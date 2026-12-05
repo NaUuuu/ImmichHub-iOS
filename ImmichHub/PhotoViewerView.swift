@@ -341,110 +341,109 @@ struct PhotoViewerView: View {
     }
 
     // MARK: - iOS 27 Floating Liquid Glass Bottom Dock (Generous Full-Area Hit Targets!)
+    @ViewBuilder
     private var bottomDock: some View {
-        Group {
-            if isTrashMode {
-                HStack(spacing: 4) {
-                    Button {
-                        Haptics.medium()
-                        if let a = currentAsset { onRestore(a) }
-                    } label: {
-                        Label("恢复此图", systemImage: "arrow.uturn.backward.circle.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
-                            .padding(.horizontal, 22)
-                            .frame(height: 52)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(LiquidPressButtonStyle())
-
-                    GlassDivider()
-
-                    Button {
-                        Haptics.medium()
-                        showPermDeleteAlert = true
-                    } label: {
-                        Label("永久删除", systemImage: "trash.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
-                            .padding(.horizontal, 22)
-                            .frame(height: 52)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(LiquidPressButtonStyle())
+        if isTrashMode {
+            HStack(spacing: 4) {
+                Button {
+                    Haptics.medium()
+                    if let a = currentAsset { onRestore(a) }
+                } label: {
+                    Label("恢复此图", systemImage: "arrow.uturn.backward.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                        .padding(.horizontal, 22)
+                        .frame(height: 52)
+                        .contentShape(Capsule())
                 }
-                .padding(.horizontal, 6)
-                .frame(height: 62)
-                .liquidGlassCapsule()
-            } else {
-                // Spacious 4-button dock: Wide Delete | Rotate L & R | Wide Refresh
-                // Every button has an explicit full-bounds .contentShape so taps NEVER miss!
-                HStack(spacing: 4) {
-                    Button {
-                        Haptics.medium()
-                        if let a = currentAsset { onDelete(a) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "trash.fill")
-                                .font(.system(size: 17, weight: .semibold))
-                            Text("删除")
-                                .font(.system(size: 15, weight: .semibold))
-                        }
+                .buttonStyle(LiquidPressButtonStyle())
+
+                GlassDivider()
+
+                Button {
+                    Haptics.medium()
+                    showPermDeleteAlert = true
+                } label: {
+                    Label("永久删除", systemImage: "trash.fill")
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
-                        .frame(minWidth: 102, height: 52)
-                        .background(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.14), in: Capsule())
+                        .padding(.horizontal, 22)
+                        .frame(height: 52)
                         .contentShape(Capsule())
-                    }
-                    .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
-
-                    GlassDivider()
-
-                    Button {
-                        Task { await quickRotate(angle: 270) }
-                    } label: {
-                        Image(systemName: "rotate.left")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 54, height: 52)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(LiquidPressButtonStyle())
-                    .disabled(isBusyAction)
-
-                    Button {
-                        Task { await quickRotate(angle: 90) }
-                    } label: {
-                        Image(systemName: "rotate.right")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 54, height: 52)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(LiquidPressButtonStyle())
-                    .disabled(isBusyAction)
-
-                    GlassDivider()
-
-                    Button {
-                        Haptics.light()
-                        onRefresh()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 16, weight: .semibold))
-                            Text("刷新")
-                                .font(.system(size: 15, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
-                        .frame(minWidth: 96, height: 52)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
                 }
-                .padding(.horizontal, 6)
-                .frame(height: 62)
-                .liquidGlassCapsule()
+                .buttonStyle(LiquidPressButtonStyle())
             }
+            .padding(.horizontal, 6)
+            .frame(height: 62)
+            .liquidGlassCapsule()
+        } else {
+            // Spacious 4-button dock: Wide Delete | Rotate L & R | Wide Refresh
+            // Every button has an explicit full-bounds .contentShape so taps NEVER miss!
+            HStack(spacing: 4) {
+                Button {
+                    Haptics.medium()
+                    if let a = currentAsset { onDelete(a) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "trash.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                        Text("删除")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                    .frame(minWidth: 102, height: 52)
+                    .background(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.14), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
+
+                GlassDivider()
+
+                Button {
+                    Task { await quickRotate(angle: 270) }
+                } label: {
+                    Image(systemName: "rotate.left")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 54, height: 52)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+                .disabled(isBusyAction)
+
+                Button {
+                    Task { await quickRotate(angle: 90) }
+                } label: {
+                    Image(systemName: "rotate.right")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 54, height: 52)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+                .disabled(isBusyAction)
+
+                GlassDivider()
+
+                Button {
+                    Haptics.light()
+                    onRefresh()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 16, weight: .semibold))
+                        Text("刷新")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(minWidth: 96, height: 52)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 62)
+            .liquidGlassCapsule()
         }
     }
 
