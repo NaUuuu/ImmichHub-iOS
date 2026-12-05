@@ -391,7 +391,7 @@ struct PhotoViewerView: View {
                             .font(.system(size: 15, weight: .semibold))
                     }
                     .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
-                    .frame(minWidth: 102, height: 52)
+                    .frame(minWidth: 104, minHeight: 52)
                     .background(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.14), in: Capsule())
                     .contentShape(Capsule())
                 }
@@ -436,7 +436,7 @@ struct PhotoViewerView: View {
                             .font(.system(size: 15, weight: .semibold))
                     }
                     .foregroundColor(.white)
-                    .frame(minWidth: 96, height: 52)
+                    .frame(minWidth: 96, minHeight: 52)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
