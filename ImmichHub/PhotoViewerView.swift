@@ -203,13 +203,27 @@ struct PhotoViewerView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if isExternalDataSaver {
-                    Text("省流")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.blue.opacity(0.24), in: Capsule())
-                        .fixedSize()
+                    if isShowingOriginal {
+                        Text("原图")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.22), in: Capsule())
+                            .fixedSize()
+                    } else if isLoadingOriginal {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.62)
+                    } else {
+                        Text("高清省流")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.24), in: Capsule())
+                            .fixedSize()
+                    }
                 } else if isLoadingOriginal {
                     ProgressView()
                         .tint(.white)
@@ -309,33 +323,32 @@ struct PhotoViewerView: View {
 
                 Divider()
 
+                if isExternalDataSaver && !isShowingOriginal {
+                    Button {
+                        Task { await forceLoadOriginalOnExternal() }
+                    } label: {
+                        Label("手动加载无损原图", systemImage: "photo.badge.arrow.down")
+                    }
+                }
+
                 Button {
-                    if isExternalDataSaver {
-                        showToast("外网省流模式：浏览用缩略图，编辑/下载/分享用原图")
+                    if isExternalDataSaver && !isShowingOriginal {
+                        showToast("外网高清省流：浏览使用 1440p 预览图 (~180KB)，编辑/下载/分享仍用原图")
                     } else if let img = loadedImage {
                         let w = Int(img.size.width * img.scale)
                         let h = Int(img.size.height * img.scale)
-                        showToast("局域网原图 · \(w) × \(h)")
+                        showToast("当前已加载无损原图 · \(w) × \(h)")
                     }
                 } label: {
-                    Label(isExternalDataSaver ? "外网省流模式 (缩略图)" : "局域网无损原图", systemImage: isExternalDataSaver ? "leaf" : "sparkles")
+                    Label(isExternalDataSaver && !isShowingOriginal ? "外网高清省流 (1440p 预览)" : "当前：无损原图", systemImage: isExternalDataSaver && !isShowingOriginal ? "leaf" : "sparkles")
                 }
             } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                        .liquidGlassCircle()
-
-                    if !isTrashMode && trashCount > 0 {
-                        Circle()
-                            .fill(Color(red: 1.0, green: 0.27, blue: 0.23))
-                            .frame(width: 9, height: 9)
-                            .offset(x: -3, y: 3)
-                    }
-                }
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                    .liquidGlassCircle()
             }
         }
     }
@@ -447,25 +460,41 @@ struct PhotoViewerView: View {
         }
     }
 
-    // MARK: - Image Loading (LAN Auto-Original / External Thumbnail Data-Saver)
+    // MARK: - Image Loading (LAN Auto-Original / External 1440p Preview Data-Saver)
     private func loadCurrentImage() async {
         guard let asset = currentAsset else { return }
         visualRotation = 0
 
         if isExternalDataSaver {
+            // External mode: show cached thumb immediately, then load Immich 1440p preview (~180KB, 95% smaller than original, Retina sharp on iPhone 14 Plus!)
+            if let cachedPreview = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "preview") {
+                await MainActor.run {
+                    loadedImage = cachedPreview
+                    isShowingOriginal = false
+                    isLoadingOriginal = false
+                }
+                return
+            }
+            let placeholder = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "thumb")
             await MainActor.run {
+                loadedImage = placeholder
                 isShowingOriginal = false
-                isLoadingOriginal = false
-                loadedImage = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "thumb")
+                isLoadingOriginal = true
             }
             do {
-                let thumb = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "thumb")
+                let preview = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview")
                 if !Task.isCancelled {
-                    await MainActor.run { loadedImage = thumb }
+                    await MainActor.run {
+                        loadedImage = preview
+                        isLoadingOriginal = false
+                    }
                 }
             } catch {
                 if !Task.isCancelled {
-                    await MainActor.run { showToast("缩略图加载失败") }
+                    await MainActor.run {
+                        isLoadingOriginal = false
+                        if loadedImage == nil { showToast("预览图加载失败") }
+                    }
                 }
             }
             return
@@ -512,6 +541,32 @@ struct PhotoViewerView: View {
         }
     }
 
+    private func forceLoadOriginalOnExternal() async {
+        guard let asset = currentAsset else { return }
+        await MainActor.run {
+            isLoadingOriginal = true
+            showToast("正在加载无损原图…")
+        }
+        do {
+            let orig = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original")
+            if !Task.isCancelled {
+                await MainActor.run {
+                    loadedImage = orig
+                    isShowingOriginal = true
+                    isLoadingOriginal = false
+                    let w = Int(orig.size.width * orig.scale)
+                    let h = Int(orig.size.height * orig.scale)
+                    showToast("已加载原图 · \(w) × \(h)")
+                }
+            }
+        } catch {
+            await MainActor.run {
+                isLoadingOriginal = false
+                showToast("原图加载失败")
+            }
+        }
+    }
+
     private func quickRotate(angle: Int) async {
         guard let asset = currentAsset, !isBusyAction else { return }
         Haptics.medium()
@@ -521,7 +576,7 @@ struct PhotoViewerView: View {
         do {
             let newId = try await HubAPI.shared.rotateOriginal(settings: settings, assetId: asset.id, angle: angle)
             onAssetReplaced(asset.id, newId)
-            let kind = isExternalDataSaver ? "thumb" : "original"
+            let kind = isExternalDataSaver ? "preview" : "original"
             let fresh = try await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind)
             await MainActor.run {
                 visualRotation = 0
@@ -606,7 +661,7 @@ struct PhotoViewerView: View {
         do {
             let newId = try await HubAPI.shared.saveEditedOriginal(settings: settings, assetId: asset.id, imageData: data)
             onAssetReplaced(asset.id, newId)
-            let kind = isExternalDataSaver ? "thumb" : "original"
+            let kind = isExternalDataSaver ? "preview" : "original"
             let fresh = try await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind)
             await MainActor.run {
                 loadedImage = fresh
