@@ -1,0 +1,299 @@
+import Foundation
+import Network
+import Darwin
+
+/// Automatically discovers ImmichHub on the local network (Bonjour + UDP broadcast)
+/// and seamlessly switches between LAN and External URLs based on reachability and network path.
+final class NetworkRouteManager: ObservableObject {
+    static let shared = NetworkRouteManager()
+
+    private let pathMonitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "com.immichhub.pathmonitor")
+    private var lastIsCellular: Bool?
+    private var lastIsWiFi: Bool?
+    private var isResolving = false
+
+    private var onRouteChangedCallback: (() -> Void)?
+
+    private init() {}
+
+    func startMonitoring(settings: HubSettings, onRouteChanged: @escaping () -> Void) {
+        self.onRouteChangedCallback = onRouteChanged
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let isCell = path.usesInterfaceType(.cellular)
+            let isWifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            if self.lastIsCellular != isCell || self.lastIsWiFi != isWifi {
+                self.lastIsCellular = isCell
+                self.lastIsWiFi = isWifi
+                Task { @MainActor in
+                    let prev = settings.activeResolvedURL
+                    await self.resolveBestRoute(settings: settings)
+                    if settings.activeResolvedURL != prev && !settings.activeResolvedURL.isEmpty {
+                        self.onRouteChangedCallback?()
+                    }
+                }
+            }
+        }
+        pathMonitor.start(queue: monitorQueue)
+    }
+
+    @MainActor
+    func resolveBestRoute(settings: HubSettings) async {
+        guard settings.mode == .hubServer else {
+            settings.activeRoute = settings.normalizedBaseURL.isEmpty ? .offline : .lan
+            return
+        }
+        if isResolving { return }
+        isResolving = true
+        defer { isResolving = false }
+
+        settings.activeRoute = .discovering
+        let pref = settings.routePreference
+        let cachedLAN = HubSettings.normalizeURL(settings.hubLANURL)
+        let extURL = HubSettings.normalizeURL(settings.hubExternalURL)
+
+        // 1. Explicit External-Only or Cellular network -> go directly to External URL
+        let onCellularOnly = (lastIsCellular == true && lastIsWiFi != true)
+        if pref == .externalOnly || (pref == .auto && onCellularOnly) {
+            if !extURL.isEmpty, await probeHealth(baseURL: extURL, timeout: 4.0) != nil {
+                settings.activeResolvedURL = extURL
+                settings.activeRoute = .external
+                return
+            }
+            if pref == .externalOnly {
+                settings.activeResolvedURL = extURL
+                settings.activeRoute = extURL.isEmpty ? .offline : .external
+                return
+            }
+        }
+
+        // 2. Fast-path: probe cached LAN URL first (1.2s timeout)
+        if !cachedLAN.isEmpty, let health = await probeHealth(baseURL: cachedLAN, timeout: 1.2) {
+            applyHealthResult(settings: settings, baseURL: cachedLAN, health: health, kind: .lan)
+            return
+        }
+
+        // 3. Zero-config LAN discovery: run Bonjour (_immichhub._tcp) and UDP broadcast concurrently
+        if let discovered = await discoverOnLAN(timeoutSeconds: 2.2) {
+            let discoveredURL = HubSettings.normalizeURL(discovered.url)
+            if !discoveredURL.isEmpty, let health = await probeHealth(baseURL: discoveredURL, timeout: 1.8) {
+                applyHealthResult(settings: settings, baseURL: discoveredURL, health: health, kind: .lan)
+                return
+            } else if !discoveredURL.isEmpty {
+                settings.hubLANURL = discoveredURL
+                if let ext = discovered.externalURL, !ext.isEmpty {
+                    settings.hubExternalURL = HubSettings.normalizeURL(ext)
+                }
+                settings.activeResolvedURL = discoveredURL
+                settings.activeRoute = .lan
+                return
+            }
+        }
+
+        // 4. Fallback to External URL (frp) when away from home LAN
+        if pref != .lanOnly {
+            let latestExt = HubSettings.normalizeURL(settings.hubExternalURL)
+            if !latestExt.isEmpty {
+                if let health = await probeHealth(baseURL: latestExt, timeout: 4.0) {
+                    applyHealthResult(settings: settings, baseURL: latestExt, health: health, kind: .external)
+                    return
+                }
+                // Even if probe timed out briefly, keep external URL selected so user can retry
+                settings.activeResolvedURL = latestExt
+                settings.activeRoute = .external
+                return
+            }
+        }
+
+        settings.activeRoute = .offline
+    }
+
+    @MainActor
+    private func applyHealthResult(settings: HubSettings, baseURL: String, health: HubHealthResponse, kind: ActiveRouteKind) {
+        if kind == .lan {
+            settings.hubLANURL = baseURL
+            // Automatically learn and keep the external (frp) URL synced from LAN server!
+            if let ext = health.external_url, !ext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let normExt = HubSettings.normalizeURL(ext)
+                if !normExt.isEmpty {
+                    settings.hubExternalURL = normExt
+                }
+            }
+        }
+        settings.activeResolvedURL = baseURL
+        settings.activeRoute = kind
+    }
+
+    private func probeHealth(baseURL: String, timeout: TimeInterval) async -> HubHealthResponse? {
+        guard let url = URL(string: baseURL + "/healthz") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            let decoded = try JSONDecoder().decode(HubHealthResponse.self, from: data)
+            if decoded.ok == true && (decoded.app == nil || decoded.app == "ImmichHub") {
+                return decoded
+            }
+        } catch {}
+        return nil
+    }
+
+    private struct DiscoveryHit {
+        let url: String
+        let externalURL: String?
+    }
+
+    /// Runs UDP broadcast discovery and Bonjour `_immichhub._tcp` browsing in parallel and returns the first valid hit.
+    private func discoverOnLAN(timeoutSeconds: Double) async -> DiscoveryHit? {
+        await withTaskGroup(of: DiscoveryHit?.self) { group in
+            group.addTask {
+                await self.discoverViaUDP(timeoutSeconds: timeoutSeconds)
+            }
+            group.addTask {
+                await self.discoverViaBonjour(timeoutSeconds: timeoutSeconds)
+            }
+            for await result in group {
+                if let hit = result {
+                    group.cancelAll()
+                    return hit
+                }
+            }
+            return nil
+        }
+    }
+
+    // MARK: - UDP Broadcast Discovery (Port 18898)
+    private func discoverViaUDP(timeoutSeconds: Double) async -> DiscoveryHit? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var resumed = false
+                func finish(_ hit: DiscoveryHit?) {
+                    guard !resumed else { return }
+                    resumed = true
+                    continuation.resume(returning: hit)
+                }
+
+                let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+                guard fd >= 0 else { finish(nil); return }
+                defer { close(fd) }
+
+                var broadcastEnable: Int32 = 1
+                setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcastEnable, socklen_t(MemoryLayout<Int32>.size))
+
+                let sec = Int(timeoutSeconds)
+                let usec = Int32((timeoutSeconds - Double(sec)) * 1_000_000)
+                var tv = timeval(tv_sec: sec, tv_usec: usec)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+                var dest = sockaddr_in()
+                dest.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                dest.sin_family = sa_family_t(AF_INET)
+                dest.sin_port = UInt16(18898).bigEndian
+                dest.sin_addr = in_addr(s_addr: INADDR_BROADCAST)
+
+                let payload = Array("IMMICH_HUB_DISCOVER".utf8)
+                withUnsafePointer(to: &dest) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        _ = sendto(fd, payload, payload.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+
+                var buf = [UInt8](repeating: 0, count: 1024)
+                var fromAddr = sockaddr_in()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &fromAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(fd, &buf, buf.count, 0, sa, &fromLen)
+                    }
+                }
+                guard n > 0 else { finish(nil); return }
+                let data = Data(buf.prefix(n))
+                if let resp = try? JSONDecoder().decode(HubHealthResponse.self, from: data), resp.ok == true {
+                    if let lan = resp.lan_url, !lan.isEmpty {
+                        finish(DiscoveryHit(url: lan, externalURL: resp.external_url))
+                        return
+                    }
+                    if let port = resp.port {
+                        var ipStr = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                        var addrCopy = fromAddr.sin_addr
+                        inet_ntop(AF_INET, &addrCopy, &ipStr, socklen_t(INET_ADDRSTRLEN))
+                        let ip = String(cString: ipStr)
+                        if !ip.isEmpty {
+                            finish(DiscoveryHit(url: "http://\(ip):\(port)", externalURL: resp.external_url))
+                            return
+                        }
+                    }
+                }
+                finish(nil)
+            }
+        }
+    }
+
+    // MARK: - Bonjour / mDNS Discovery (_immichhub._tcp)
+    private func discoverViaBonjour(timeoutSeconds: Double) async -> DiscoveryHit? {
+        await withCheckedContinuation { continuation in
+            let queue = DispatchQueue(label: "com.immichhub.bonjour")
+            let params = NWParameters()
+            params.includePeerToPeer = true
+            let browser = NWBrowser(for: .bonjour(type: "_immichhub._tcp", domain: nil), using: params)
+            let lock = NSLock()
+            var finished = false
+            var activeConnections: [NWConnection] = []
+
+            func complete(_ hit: DiscoveryHit?) {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !finished else { return }
+                finished = true
+                browser.cancel()
+                activeConnections.forEach { $0.cancel() }
+                activeConnections.removeAll()
+                continuation.resume(returning: hit)
+            }
+
+            browser.browseResultsChangedHandler = { results, _ in
+                for result in results {
+                    if case .bonjour(let txt) = result.metadata {
+                        let ip = txt["ip"]
+                        let portStr = txt["port"]
+                        if let ip, !ip.isEmpty, let portStr, !portStr.isEmpty {
+                            complete(DiscoveryHit(url: "http://\(ip):\(portStr)", externalURL: nil))
+                            return
+                        }
+                    }
+                    // Resolve endpoint IP & port via NWConnection if TXT wasn't present
+                    let conn = NWConnection(to: result.endpoint, using: .tcp)
+                    lock.lock()
+                    if finished { lock.unlock(); return }
+                    activeConnections.append(conn)
+                    lock.unlock()
+                    conn.stateUpdateHandler = { state in
+                        if case .ready = state,
+                           let remote = conn.currentPath?.remoteEndpoint,
+                           case .hostPort(let host, let port) = remote {
+                            let hostStr = "\(host)".components(separatedBy: "%").first ?? ""
+                            if !hostStr.isEmpty {
+                                let formattedHost = hostStr.contains(":") ? "[\(hostStr)]" : hostStr
+                                complete(DiscoveryHit(url: "http://\(formattedHost):\(port.rawValue)", externalURL: nil))
+                            }
+                        }
+                    }
+                    conn.start(queue: queue)
+                }
+            }
+
+            browser.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeoutSeconds) {
+                complete(nil)
+            }
+        }
+    }
+}

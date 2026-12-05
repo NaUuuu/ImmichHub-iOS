@@ -1,0 +1,385 @@
+import Foundation
+import UIKit
+
+enum HubAPIError: LocalizedError {
+    case invalidURL
+    case httpError(Int, String)
+    case invalidImage
+    case missingAPIKey
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL: return "服务器地址无效，请在设置中检查"
+        case .httpError(let code, let msg): return "HTTP \(code): \(msg)"
+        case .invalidImage: return "无法解析图片数据"
+        case .missingAPIKey: return "直连模式需要填写 Immich API Key"
+        }
+    }
+}
+
+final class HubAPI {
+    static let shared = HubAPI()
+
+    private let session: URLSession
+    private let imageCache = NSCache<NSString, UIImage>()
+    private var cacheBusters: [String: String] = [:]
+    private let busterLock = NSLock()
+
+    private init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 180
+        cfg.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 256 * 1024 * 1024)
+        self.session = URLSession(configuration: cfg)
+        imageCache.countLimit = 220
+    }
+
+    func bumpCacheBuster(for id: String) {
+        busterLock.lock()
+        cacheBusters[id] = String(Int(Date().timeIntervalSince1970 * 1000))
+        busterLock.unlock()
+        imageCache.removeAllObjects()
+    }
+
+    func cacheBuster(for id: String) -> String {
+        busterLock.lock()
+        defer { busterLock.unlock() }
+        return cacheBusters[id] ?? ""
+    }
+
+    func clearImageCache() {
+        imageCache.removeAllObjects()
+    }
+
+    private func makeRequest(settings: HubSettings, path: String, method: String = "GET", jsonBody: [String: Any]? = nil) throws -> URLRequest {
+        let base = settings.normalizedBaseURL
+        guard !base.isEmpty, let url = URL(string: base + path) else {
+            throw HubAPIError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if settings.mode == .directImmich {
+            let key = settings.directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if key.isEmpty { throw HubAPIError.missingAPIKey }
+            req.setValue(key, forHTTPHeaderField: "x-api-key")
+        }
+        if let body = jsonBody {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        return req
+    }
+
+    // MARK: - Random Assets
+    func fetchRandom(settings: HubSettings) async throws -> [AssetItem] {
+        if settings.mode == .hubServer {
+            let req = try makeRequest(settings: settings, path: "/api/random?count=\(settings.randomCount)")
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+            return try JSONDecoder().decode([AssetItem].self, from: data)
+        } else {
+            let req = try makeRequest(
+                settings: settings,
+                path: "/api/search/random",
+                method: "POST",
+                jsonBody: ["size": settings.randomCount, "type": "IMAGE", "withExif": false]
+            )
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+            return parseImmichAssetArray(data)
+        }
+    }
+
+    // MARK: - Image Fetching (Thumb / Preview / Original)
+    func fetchImage(settings: HubSettings, assetId: String, kind: String) async throws -> UIImage {
+        let buster = cacheBuster(for: assetId)
+        let cacheKey = "\(settings.normalizedBaseURL)|\(kind)|\(assetId)|\(buster)" as NSString
+        if let cached = imageCache.object(forKey: cacheKey) {
+            return cached
+        }
+        let (data, _) = try await fetchImageData(settings: settings, assetId: assetId, kind: kind)
+        guard let img = UIImage(data: data) else { throw HubAPIError.invalidImage }
+        if kind != "original" {
+            imageCache.setObject(img, forKey: cacheKey)
+        }
+        return img
+    }
+
+    func fetchImageData(settings: HubSettings, assetId: String, kind: String) async throws -> (Data, String) {
+        let buster = cacheBuster(for: assetId)
+        let q = buster.isEmpty ? "" : (kind == "thumb" || kind == "preview" ? "&t=\(buster)" : "?t=\(buster)")
+
+        let path: String
+        if settings.mode == .hubServer {
+            let bq = buster.isEmpty ? "" : "?t=\(buster)"
+            switch kind {
+            case "thumb": path = "/api/thumb/\(assetId)\(bq)"
+            case "preview": path = "/api/preview/\(assetId)\(bq)"
+            default: path = "/api/original/\(assetId)\(bq)"
+            }
+        } else {
+            switch kind {
+            case "thumb": path = "/api/assets/\(assetId)/thumbnail?size=thumbnail\(q)"
+            case "preview": path = "/api/assets/\(assetId)/thumbnail?size=preview\(q)"
+            default: path = "/api/assets/\(assetId)/original\(q)"
+            }
+        }
+
+        let req = try makeRequest(settings: settings, path: path)
+        let (data, resp) = try await session.data(for: req)
+        try validateHTTP(resp, data)
+        let mime = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
+        return (data, mime)
+    }
+
+    // MARK: - Direct Browse-Mode Rotate (Acts on Immich Original!)
+    func rotateOriginal(settings: HubSettings, assetId: String, angle: Int) async throws -> String {
+        if settings.mode == .hubServer {
+            let req = try makeRequest(settings: settings, path: "/api/rotate/\(assetId)?angle=\(angle)", method: "POST")
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+            let parsed = try JSONDecoder().decode(RotateResponse.self, from: data)
+            let newId = parsed.new_id ?? assetId
+            bumpCacheBuster(for: newId)
+            return newId
+        } else {
+            // Direct Immich mode: download original, rotate pixels cleanly, upload + copyAsset + delete old
+            let (origData, mime) = try await fetchImageData(settings: settings, assetId: assetId, kind: "original")
+            guard let uiImg = UIImage(data: origData) else { throw HubAPIError.invalidImage }
+            let rotated = uiImg.rotatedByDegrees(CGFloat(angle))
+            let isPNG = mime.lowercased().contains("png")
+            guard let outData = isPNG ? rotated.pngData() : rotated.jpegData(compressionQuality: 0.95) else {
+                throw HubAPIError.invalidImage
+            }
+            return try await replaceAssetDirect(settings: settings, oldId: assetId, imageData: outData, isPNG: isPNG)
+        }
+    }
+
+    // MARK: - Save Edited / Cropped Original
+    func saveEditedOriginal(settings: HubSettings, assetId: String, imageData: Data, isPNG: Bool = false) async throws -> String {
+        if settings.mode == .hubServer {
+            var req = try makeRequest(settings: settings, path: "/api/edit/\(assetId)", method: "POST")
+            req.setValue(isPNG ? "image/png" : "image/jpeg", forHTTPHeaderField: "Content-Type")
+            req.httpBody = imageData
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+            let parsed = try JSONDecoder().decode(RotateResponse.self, from: data)
+            let newId = parsed.new_id ?? assetId
+            bumpCacheBuster(for: newId)
+            return newId
+        } else {
+            return try await replaceAssetDirect(settings: settings, oldId: assetId, imageData: imageData, isPNG: isPNG)
+        }
+    }
+
+    private func replaceAssetDirect(settings: HubSettings, oldId: String, imageData: Data, isPNG: Bool) async throws -> String {
+        // Fetch metadata first
+        var origName = "\(oldId).jpg"
+        var createdAt = ISO8601DateFormatter().string(from: Date())
+        var isFav = false
+        var deviceId = "immichhub-ios"
+        if let metaReq = try? makeRequest(settings: settings, path: "/api/assets/\(oldId)"),
+           let (metaData, metaResp) = try? await session.data(for: metaReq),
+           (metaResp as? HTTPURLResponse)?.statusCode == 200,
+           let obj = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any] {
+            if let n = obj["originalFileName"] as? String, !n.isEmpty { origName = n }
+            if let c = obj["fileCreatedAt"] as? String, !c.isEmpty { createdAt = c }
+            if let f = obj["isFavorite"] as? Bool { isFav = f }
+            if let d = obj["deviceId"] as? String, !d.isEmpty { deviceId = d }
+        }
+
+        let ext = isPNG ? "png" : "jpg"
+        let stem = (origName as NSString).deletingPathExtension
+        let uploadName = "\(stem).\(ext)"
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        func addField(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        addField("deviceAssetId", "ios-edit-\(oldId)-\(Int(Date().timeIntervalSince1970 * 1000))")
+        addField("deviceId", deviceId)
+        addField("fileCreatedAt", createdAt)
+        addField("fileModifiedAt", ISO8601DateFormatter().string(from: Date()))
+        addField("isFavorite", isFav ? "true" : "false")
+
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"assetData\"; filename=\"\(uploadName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(isPNG ? "image/png" : "image/jpeg")\r\n\r\n".data(using: .utf8)!)
+        body.append(imageData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var upReq = try makeRequest(settings: settings, path: "/api/assets", method: "POST")
+        upReq.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        upReq.httpBody = body
+        let (upData, upResp) = try await session.data(for: upReq)
+        try validateHTTP(upResp, upData)
+
+        let upObj = (try? JSONSerialization.jsonObject(with: upData) as? [String: Any]) ?? [:]
+        let newId = (upObj["id"] as? String) ?? oldId
+
+        if newId != oldId {
+            // Copy albums / favorites / stack via Immich v2/v3 PUT /api/assets/copy
+            let copyReq = try makeRequest(settings: settings, path: "/api/assets/copy", method: "PUT", jsonBody: [
+                "sourceId": oldId,
+                "targetId": newId,
+                "albums": true,
+                "favorite": true,
+                "sharedLinks": true,
+                "sidecar": true,
+                "stack": true
+            ])
+            _ = try? await session.data(for: copyReq)
+
+            let delReq = try makeRequest(settings: settings, path: "/api/assets", method: "DELETE", jsonBody: [
+                "ids": [oldId],
+                "force": false
+            ])
+            _ = try? await session.data(for: delReq)
+        }
+        bumpCacheBuster(for: newId)
+        return newId
+    }
+
+    // MARK: - Delete Asset
+    func deleteAsset(settings: HubSettings, assetId: String) async throws {
+        if settings.mode == .hubServer {
+            let req = try makeRequest(settings: settings, path: "/api/asset/\(assetId)", method: "DELETE")
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+        } else {
+            let req = try makeRequest(settings: settings, path: "/api/assets", method: "DELETE", jsonBody: [
+                "ids": [assetId],
+                "force": false
+            ])
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+        }
+    }
+
+    // MARK: - Recently Deleted / Trash
+    func fetchTrash(settings: HubSettings, page: Int = 1, size: Int = 100) async throws -> TrashResponse {
+        if settings.mode == .hubServer {
+            let req = try makeRequest(settings: settings, path: "/api/trash?page=\(page)&size=\(size)")
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+            return try JSONDecoder().decode(TrashResponse.self, from: data)
+        } else {
+            let req = try makeRequest(settings: settings, path: "/api/search/metadata", method: "POST", jsonBody: [
+                "trashedAfter": "1970-01-01T00:00:00.000Z",
+                "withDeleted": true,
+                "page": page,
+                "size": size,
+                "order": "desc"
+            ])
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+            let root = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let assetsObj = (root["assets"] as? [String: Any]) ?? [:]
+            let nextPage = assetsObj["nextPage"] as? String
+            let rawItems = assetsObj["items"] as? [[String: Any]] ?? []
+            let items = rawItems.compactMap { dict -> AssetItem? in
+                if let tr = dict["isTrashed"] as? Bool, !tr { return nil }
+                guard let id = dict["id"] as? String else { return nil }
+                let name = (dict["originalFileName"] as? String) ?? (dict["originalPath"] as? String) ?? id
+                return AssetItem(id: id, name: name, type: dict["type"] as? String, trashedAt: dict["deletedAt"] as? String, createdAt: dict["fileCreatedAt"] as? String)
+            }
+            var exactTotal = items.count
+            if let bucketReq = try? makeRequest(settings: settings, path: "/api/timeline/buckets?isTrashed=true"),
+               let (bData, bResp) = try? await session.data(for: bucketReq),
+               (bResp as? HTTPURLResponse)?.statusCode == 200,
+               let arr = try? JSONSerialization.jsonObject(with: bData) as? [[String: Any]] {
+                exactTotal = arr.reduce(0) { $0 + ($1["count"] as? Int ?? 0) }
+            }
+            return TrashResponse(items: items, total: exactTotal, count: items.count, page: page, nextPage: nextPage)
+        }
+    }
+
+    func restoreTrash(settings: HubSettings, ids: [String]) async throws -> Int {
+        let path = settings.mode == .hubServer ? "/api/trash/restore" : "/api/trash/restore/assets"
+        let req = try makeRequest(settings: settings, path: path, method: "POST", jsonBody: ["ids": ids])
+        let (data, resp) = try await session.data(for: req)
+        try validateHTTP(resp, data)
+        let parsed = try? JSONDecoder().decode(TrashActionResponse.self, from: data)
+        return parsed?.count ?? ids.count
+    }
+
+    func permanentlyDelete(settings: HubSettings, ids: [String]) async throws {
+        if settings.mode == .hubServer {
+            let req = try makeRequest(settings: settings, path: "/api/trash/delete", method: "POST", jsonBody: ["ids": ids])
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+        } else {
+            let req = try makeRequest(settings: settings, path: "/api/assets", method: "DELETE", jsonBody: ["ids": ids, "force": true])
+            let (data, resp) = try await session.data(for: req)
+            try validateHTTP(resp, data)
+        }
+    }
+
+    func emptyTrash(settings: HubSettings) async throws -> Int {
+        let req = try makeRequest(settings: settings, path: "/api/trash/empty", method: "POST")
+        let (data, resp) = try await session.data(for: req)
+        try validateHTTP(resp, data)
+        let parsed = try? JSONDecoder().decode(TrashActionResponse.self, from: data)
+        return parsed?.count ?? 0
+    }
+
+    // MARK: - Helpers
+    private func validateHTTP(_ response: URLResponse, _ data: Data) throws {
+        guard let http = response as? HTTPURLResponse else { return }
+        if http.statusCode < 200 || http.statusCode >= 300 {
+            let msg = String(data: data.prefix(300), encoding: .utf8) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw HubAPIError.httpError(http.statusCode, msg)
+        }
+    }
+
+    private func parseImmichAssetArray(_ data: Data) -> [AssetItem] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        let rawList: [[String: Any]]
+        if let arr = json as? [[String: Any]] {
+            rawList = arr
+        } else if let dict = json as? [String: Any], let a = dict["assets"] as? [String: Any], let items = a["items"] as? [[String: Any]] {
+            rawList = items
+        } else {
+            return []
+        }
+        return rawList.compactMap { d in
+            guard let id = d["id"] as? String else { return nil }
+            let name = (d["originalFileName"] as? String) ?? (d["originalPath"] as? String) ?? id
+            return AssetItem(id: id, name: name, type: d["type"] as? String, trashedAt: nil, createdAt: d["fileCreatedAt"] as? String)
+        }
+    }
+}
+
+extension UIImage {
+    func rotatedByDegrees(_ degrees: CGFloat) -> UIImage {
+        let normalized = normalizedOrientation()
+        let radians = degrees * .pi / 180
+        var newSize = CGRect(origin: .zero, size: normalized.size)
+            .applying(CGAffineTransform(rotationAngle: radians)).integral.size
+        newSize.width = max(1, floor(newSize.width))
+        newSize.height = max(1, floor(newSize.height))
+
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            cg.translateBy(x: newSize.width / 2, y: newSize.height / 2)
+            cg.rotate(by: radians)
+            normalized.draw(in: CGRect(x: -normalized.size.width / 2, y: -normalized.size.height / 2, width: normalized.size.width, height: normalized.size.height))
+        }
+    }
+
+    func normalizedOrientation() -> UIImage {
+        if imageOrientation == .up { return self }
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { _ in
+            draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
