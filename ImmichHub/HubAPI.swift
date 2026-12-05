@@ -276,7 +276,7 @@ final class HubAPI {
         }
     }
 
-    // MARK: - Recently Deleted / Trash
+    // MARK: - Recently Deleted / Trash (Sorted by deletion time descending, newest first)
     func fetchTrash(settings: HubSettings, page: Int = 1, size: Int = 100) async throws -> TrashResponse {
         if settings.mode == .hubServer {
             let req = try makeRequest(settings: settings, path: "/api/trash?page=\(page)&size=\(size)")
@@ -284,33 +284,45 @@ final class HubAPI {
             try validateHTTP(resp, data)
             return try JSONDecoder().decode(TrashResponse.self, from: data)
         } else {
-            let req = try makeRequest(settings: settings, path: "/api/search/metadata", method: "POST", jsonBody: [
-                "trashedAfter": "1970-01-01T00:00:00.000Z",
-                "withDeleted": true,
-                "page": page,
-                "size": size,
-                "order": "desc"
-            ])
-            let (data, resp) = try await session.data(for: req)
-            try validateHTTP(resp, data)
-            let root = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            let assetsObj = (root["assets"] as? [String: Any]) ?? [:]
-            let nextPage = assetsObj["nextPage"] as? String
-            let rawItems = assetsObj["items"] as? [[String: Any]] ?? []
-            let items = rawItems.compactMap { dict -> AssetItem? in
-                if let tr = dict["isTrashed"] as? Bool, !tr { return nil }
-                guard let id = dict["id"] as? String else { return nil }
-                let name = (dict["originalFileName"] as? String) ?? (dict["originalPath"] as? String) ?? id
-                return AssetItem(id: id, name: name, type: dict["type"] as? String, trashedAt: dict["deletedAt"] as? String, createdAt: dict["fileCreatedAt"] as? String)
+            var allItems: [AssetItem] = []
+            let batch = 1000
+            for fetchPage in 1...10 {
+                let req = try makeRequest(settings: settings, path: "/api/search/metadata", method: "POST", jsonBody: [
+                    "trashedAfter": "1970-01-01T00:00:00.000Z",
+                    "withDeleted": true,
+                    "page": fetchPage,
+                    "size": batch,
+                    "order": "desc"
+                ])
+                let (data, resp) = try await session.data(for: req)
+                try validateHTTP(resp, data)
+                let root = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                let assetsObj = (root["assets"] as? [String: Any]) ?? [:]
+                let next = assetsObj["nextPage"] as? String
+                let rawItems = assetsObj["items"] as? [[String: Any]] ?? []
+                for dict in rawItems {
+                    if let tr = dict["isTrashed"] as? Bool, !tr { continue }
+                    guard let id = dict["id"] as? String else { continue }
+                    let name = (dict["originalFileName"] as? String) ?? (dict["originalPath"] as? String) ?? id
+                    let delAt = (dict["deletedAt"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                        ?? (dict["updatedAt"] as? String)
+                    allItems.append(AssetItem(id: id, name: name, type: dict["type"] as? String, trashedAt: delAt, createdAt: dict["fileCreatedAt"] as? String))
+                }
+                if next == nil || (next ?? "").isEmpty || rawItems.count < batch {
+                    break
+                }
             }
-            var exactTotal = items.count
-            if let bucketReq = try? makeRequest(settings: settings, path: "/api/timeline/buckets?isTrashed=true"),
-               let (bData, bResp) = try? await session.data(for: bucketReq),
-               (bResp as? HTTPURLResponse)?.statusCode == 200,
-               let arr = try? JSONSerialization.jsonObject(with: bData) as? [[String: Any]] {
-                exactTotal = arr.reduce(0) { $0 + ($1["count"] as? Int ?? 0) }
+            // Sort by deletion timestamp descending (most recently deleted first)
+            allItems.sort { ($0.trashedAt ?? "") > ($1.trashedAt ?? "") }
+            let total = allItems.count
+            let start = max(0, (page - 1) * size)
+            guard start < total else {
+                return TrashResponse(items: [], total: total, count: 0, page: page, nextPage: nil)
             }
-            return TrashResponse(items: items, total: exactTotal, count: items.count, page: page, nextPage: nextPage)
+            let end = min(total, start + size)
+            let slice = Array(allItems[start..<end])
+            let nextPage = end < total ? "\(page + 1)" : nil
+            return TrashResponse(items: slice, total: total, count: slice.count, page: page, nextPage: nextPage)
         }
     }
 

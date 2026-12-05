@@ -4,7 +4,9 @@ struct PhotoViewerView: View {
     @Binding var items: [AssetItem]
     @Binding var currentIndex: Int
     let isTrashMode: Bool
+    let trashCount: Int
     let onClose: () -> Void
+    let onOpenTrash: () -> Void
     let onRefresh: () -> Void
     let onDelete: (AssetItem) -> Void
     let onRestore: (AssetItem) -> Void
@@ -300,71 +302,99 @@ struct PhotoViewerView: View {
                 .frame(height: 58)
                 .liquidGlassCapsule()
             } else {
-                HStack(spacing: 2) {
-                    Button {
-                        Haptics.medium()
-                        if let a = currentAsset { onDelete(a) }
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
-                            .frame(width: 52, height: 48)
+                HStack(spacing: 10) {
+                    HStack(spacing: 2) {
+                        Button {
+                            Haptics.medium()
+                            if let a = currentAsset { onDelete(a) }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                                .frame(width: 48, height: 48)
+                        }
+                        .buttonStyle(LiquidPressButtonStyle())
+
+                        GlassDivider()
+
+                        Button {
+                            Task { await quickRotate(angle: 270) }
+                        } label: {
+                            Image(systemName: "rotate.left")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 46, height: 48)
+                        }
+                        .buttonStyle(LiquidPressButtonStyle())
+                        .disabled(isBusyAction)
+
+                        Button {
+                            Task { await quickRotate(angle: 90) }
+                        } label: {
+                            Image(systemName: "rotate.right")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 46, height: 48)
+                        }
+                        .buttonStyle(LiquidPressButtonStyle())
+                        .disabled(isBusyAction)
+
+                        GlassDivider()
+
+                        Button {
+                            Task { await openEditor() }
+                        } label: {
+                            Image(systemName: "crop")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 46, height: 48)
+                        }
+                        .buttonStyle(LiquidPressButtonStyle())
+                        .disabled(isBusyAction)
+
+                        GlassDivider()
+
+                        Button {
+                            Haptics.light()
+                            onRefresh()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 48, height: 48)
+                        }
+                        .buttonStyle(LiquidPressButtonStyle())
                     }
-                    .buttonStyle(LiquidPressButtonStyle())
+                    .padding(.horizontal, 6)
+                    .frame(height: 58)
+                    .liquidGlassCapsule()
 
-                    GlassDivider()
-
-                    Button {
-                        Task { await quickRotate(angle: 270) }
-                    } label: {
-                        Image(systemName: "rotate.left")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 50, height: 48)
-                    }
-                    .buttonStyle(LiquidPressButtonStyle())
-                    .disabled(isBusyAction)
-
-                    Button {
-                        Task { await quickRotate(angle: 90) }
-                    } label: {
-                        Image(systemName: "rotate.right")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 50, height: 48)
-                    }
-                    .buttonStyle(LiquidPressButtonStyle())
-                    .disabled(isBusyAction)
-
-                    GlassDivider()
-
-                    Button {
-                        Task { await openEditor() }
-                    } label: {
-                        Image(systemName: "crop")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 50, height: 48)
-                    }
-                    .buttonStyle(LiquidPressButtonStyle())
-                    .disabled(isBusyAction)
-
-                    GlassDivider()
-
+                    // Detached iOS 27 Liquid Glass lens to jump straight into Recently Deleted (Trash)
                     Button {
                         Haptics.light()
-                        onRefresh()
+                        onOpenTrash()
                     } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 52, height: 48)
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 58, height: 58)
+                                .liquidGlassCircle()
+
+                            if trashCount > 0 {
+                                Text(trashCount > 99 ? "99+" : "\(trashCount)")
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color(red: 1.0, green: 0.27, blue: 0.23), in: Capsule())
+                                    .offset(x: 2, y: -2)
+                            }
+                        }
                     }
                     .buttonStyle(LiquidPressButtonStyle())
+                    .accessibilityLabel("进入回收站")
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 58)
-                .liquidGlassCapsule()
             }
         }
     }

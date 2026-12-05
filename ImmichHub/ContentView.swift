@@ -129,7 +129,15 @@ struct ContentView: View {
                 items: viewerIsTrash ? $trashAssets : $randomAssets,
                 currentIndex: $viewerIndex,
                 isTrashMode: viewerIsTrash,
+                trashCount: trashTotal,
                 onClose: { viewerOpen = false },
+                onOpenTrash: {
+                    viewerOpen = false
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        activeTab = .trash
+                    }
+                    Task { await loadTrash(reset: true) }
+                },
                 onRefresh: { Task { await loadRandom() } },
                 onDelete: { item in deleteRandomAsset(item) },
                 onRestore: { item in Task { await restoreTrash(ids: [item.id]) } },
@@ -614,6 +622,7 @@ struct ContentView: View {
     private func deleteRandomAsset(_ item: AssetItem) {
         guard let idx = randomAssets.firstIndex(where: { $0.id == item.id }) else { return }
         randomAssets.remove(at: idx)
+        trashTotal += 1
         if viewerOpen && !viewerIsTrash {
             if randomAssets.isEmpty {
                 viewerOpen = false
