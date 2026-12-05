@@ -22,6 +22,7 @@ final class HubAPI {
 
     private let session: URLSession
     private let imageCache = NSCache<NSString, UIImage>()
+    private let originalCache = NSCache<NSString, UIImage>()
     private var cacheBusters: [String: String] = [:]
     private let busterLock = NSLock()
 
@@ -32,6 +33,7 @@ final class HubAPI {
         cfg.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 256 * 1024 * 1024)
         self.session = URLSession(configuration: cfg)
         imageCache.countLimit = 220
+        originalCache.countLimit = 8
     }
 
     func bumpCacheBuster(for id: String) {
@@ -39,6 +41,7 @@ final class HubAPI {
         cacheBusters[id] = String(Int(Date().timeIntervalSince1970 * 1000))
         busterLock.unlock()
         imageCache.removeAllObjects()
+        originalCache.removeAllObjects()
     }
 
     func cacheBuster(for id: String) -> String {
@@ -49,6 +52,16 @@ final class HubAPI {
 
     func clearImageCache() {
         imageCache.removeAllObjects()
+        originalCache.removeAllObjects()
+    }
+
+    func cachedImage(settings: HubSettings, assetId: String, kind: String) -> UIImage? {
+        let buster = cacheBuster(for: assetId)
+        let cacheKey = "\(settings.normalizedBaseURL)|\(kind)|\(assetId)|\(buster)" as NSString
+        if kind == "original" {
+            return originalCache.object(forKey: cacheKey)
+        }
+        return imageCache.object(forKey: cacheKey)
     }
 
     private func makeRequest(settings: HubSettings, path: String, method: String = "GET", jsonBody: [String: Any]? = nil) throws -> URLRequest {
@@ -95,12 +108,16 @@ final class HubAPI {
     func fetchImage(settings: HubSettings, assetId: String, kind: String) async throws -> UIImage {
         let buster = cacheBuster(for: assetId)
         let cacheKey = "\(settings.normalizedBaseURL)|\(kind)|\(assetId)|\(buster)" as NSString
-        if let cached = imageCache.object(forKey: cacheKey) {
+        if kind == "original" {
+            if let cached = originalCache.object(forKey: cacheKey) { return cached }
+        } else if let cached = imageCache.object(forKey: cacheKey) {
             return cached
         }
         let (data, _) = try await fetchImageData(settings: settings, assetId: assetId, kind: kind)
         guard let img = UIImage(data: data) else { throw HubAPIError.invalidImage }
-        if kind != "original" {
+        if kind == "original" {
+            originalCache.setObject(img, forKey: cacheKey)
+        } else {
             imageCache.setObject(img, forKey: cacheKey)
         }
         return img

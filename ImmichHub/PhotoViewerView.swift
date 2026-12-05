@@ -14,18 +14,12 @@ struct PhotoViewerView: View {
     @EnvironmentObject var settings: HubSettings
 
     @State private var loadedImage: UIImage?
-    @State private var isLoadingImage = false
+    @State private var isLoadingOriginal = false
     @State private var isShowingOriginal = false
     @State private var isBusyAction = false
     @State private var visualRotation: Double = 0
     @State private var toastText: String?
     @State private var showHUD = true
-
-    @State private var scale: CGFloat = 1.0
-    @State private var lastScale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
-    @State private var dismissDragY: CGFloat = 0
 
     @State private var sharePayload: SharePayload?
     @State private var showEditor = false
@@ -38,106 +32,106 @@ struct PhotoViewerView: View {
     }
 
     /// External mode strictly uses thumbnails for browsing to save data;
-    /// full originals are ONLY fetched for explicit Edit, Download, or Share actions.
+    /// LAN mode automatically loads full Originals;
+    /// Edit, Download, and Share ALWAYS use full Originals in all modes.
     private var isExternalDataSaver: Bool {
         settings.mode == .hubServer && settings.activeRoute == .external
     }
 
     var body: some View {
-        GeometryReader { screen in
-            let dismissProgress = min(1.0, max(0.0, dismissDragY / 260.0))
-            ZStack {
-                Color.black
-                    .opacity(1.0 - dismissProgress * 0.45)
-                    .ignoresSafeArea()
-
-                // Strictly bounded Ambient Color-Bleed Background (NEVER expands ZStack width!)
-                if let img = loadedImage {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: screen.size.width, height: screen.size.height + screen.safeAreaInsets.top + screen.safeAreaInsets.bottom)
-                        .clipped()
-                        .blur(radius: 56)
-                        .saturation(1.45)
-                        .opacity(0.42 * (1.0 - dismissProgress))
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                }
-
-                // Strictly screen-bounded foreground image (ZERO overflow on iPhone 14 Plus!)
+        ZStack {
+            // Layer 1: True full-screen edge-to-edge ambient blurred background
+            // Covers notch area AND bottom home-indicator area 100% with overscan so zero black bars appear!
+            GeometryReader { full in
                 ZStack {
+                    Color.black
                     if let img = loadedImage {
                         Image(uiImage: img)
                             .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: screen.size.width, maxHeight: screen.size.height)
-                            .rotationEffect(.degrees(visualRotation))
-                            .scaleEffect(scale * (1.0 - dismissProgress * 0.14))
-                            .offset(x: offset.width, y: offset.height + dismissDragY)
-                            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: visualRotation)
-                    } else {
-                        ProgressView()
-                            .tint(.white)
-                            .scaleEffect(1.2)
+                            .scaledToFill()
+                            .frame(width: full.size.width * 1.24, height: full.size.height * 1.24)
+                            .position(x: full.size.width * 0.5, y: full.size.height * 0.5)
+                            .blur(radius: 52)
+                            .saturation(1.45)
+                            .opacity(0.62)
                     }
+                    // Subtle neutral vignette so white Liquid Glass stays crisp on very bright photos
+                    Color.black.opacity(0.24)
                 }
-                .frame(width: screen.size.width, height: screen.size.height)
+                .frame(width: full.size.width, height: full.size.height)
                 .clipped()
-                .contentShape(Rectangle())
-                .gesture(magnificationGesture)
-                .simultaneousGesture(dragGesture(in: screen.size))
-                .onTapGesture(count: 2) {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                        if scale > 1.05 {
-                            resetZoom()
-                        } else {
-                            scale = 2.5
-                            lastScale = 2.5
-                        }
-                    }
-                }
-                .onTapGesture(count: 1) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showHUD.toggle()
-                    }
-                }
-
-                // Floating iOS 27 Liquid Glass HUD Overlays (Strictly bounded to screen width)
-                VStack(spacing: 0) {
-                    if showHUD {
-                        topBar
-                            .padding(.horizontal, 14)
-                            .padding(.top, 8)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-
-                    Spacer()
-
-                    if let msg = toastText {
-                        Text(msg)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .liquidGlassCapsule()
-                            .padding(.bottom, 12)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-
-                    if showHUD {
-                        bottomDock
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 12)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                }
-                .frame(width: screen.size.width, height: screen.size.height)
             }
-            .frame(width: screen.size.width, height: screen.size.height)
-            .clipped()
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+
+            // Layer 2: Native UIScrollView photo canvas (edge-to-edge, simultaneous 2-finger pinch + pan, 1-finger pan)
+            ZStack {
+                ZoomablePhotoView(
+                    image: loadedImage,
+                    assetKey: currentAsset?.id ?? "",
+                    visualRotation: visualRotation,
+                    onSingleTap: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showHUD.toggle()
+                        }
+                    },
+                    onSwipeLeft: {
+                        if currentIndex < items.count - 1 {
+                            Haptics.light()
+                            currentIndex += 1
+                        }
+                    },
+                    onSwipeRight: {
+                        if currentIndex > 0 {
+                            Haptics.light()
+                            currentIndex -= 1
+                        }
+                    },
+                    onSwipeDown: {
+                        Haptics.light()
+                        onClose()
+                    }
+                )
+                .ignoresSafeArea()
+
+                if loadedImage == nil {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(1.25)
+                }
+            }
+
+            // Layer 3: Floating iOS 27 Liquid Glass HUD (automatically respects iPhone 14 Plus notch & bottom safe area)
+            VStack(spacing: 0) {
+                if showHUD {
+                    topBar
+                        .padding(.horizontal, 14)
+                        .padding(.top, 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                Spacer()
+
+                if let msg = toastText {
+                    Text(msg)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule()
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if showHUD {
+                    bottomDock
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
         }
-        .task(id: "\(currentAsset?.id ?? "")-\(isShowingOriginal)-\(isExternalDataSaver)") {
+        .task(id: "\(currentAsset?.id ?? "")-\(isExternalDataSaver)") {
             await loadCurrentImage()
         }
         .sheet(item: $sharePayload) { payload in
@@ -162,7 +156,7 @@ struct PhotoViewerView: View {
         }
     }
 
-    // MARK: - iOS 27 Floating Top Bar (Compact for 428pt iPhone 14 Plus)
+    // MARK: - iOS 27 Floating Top Bar
     private var topBar: some View {
         HStack(spacing: 8) {
             Button {
@@ -195,7 +189,7 @@ struct PhotoViewerView: View {
             .frame(maxWidth: .infinity)
             .liquidGlassCapsule()
 
-            // Right Unified Action Capsule: [Original/Data-Saver | Share | Download]
+            // Right Unified Action Capsule: [Original/Data-Saver Status | Share | Download]
             HStack(spacing: 2) {
                 if isExternalDataSaver {
                     Button {
@@ -216,14 +210,24 @@ struct PhotoViewerView: View {
                 } else {
                     Button {
                         Haptics.light()
-                        isShowingOriginal = true
-                        showToast("正在加载未压缩原图…")
+                        if isShowingOriginal, let img = loadedImage {
+                            let w = Int(img.size.width * img.scale)
+                            let h = Int(img.size.height * img.scale)
+                            showToast("局域网已自动加载原图 · \(w) × \(h)")
+                        } else {
+                            showToast("正在加载原图…")
+                        }
                     } label: {
-                        Text(isShowingOriginal ? "原图✓" : "原图")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(isShowingOriginal ? Color(red: 0.19, green: 0.82, blue: 0.35) : .white)
-                            .padding(.horizontal, 10)
-                            .frame(height: 36)
+                        HStack(spacing: 4) {
+                            if isLoadingOriginal {
+                                ProgressView().tint(.white).scaleEffect(0.65)
+                            }
+                            Text(isShowingOriginal ? "原图" : "加载")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(isShowingOriginal ? Color(red: 0.19, green: 0.82, blue: 0.35) : .white.opacity(0.85))
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
                     }
                     .buttonStyle(LiquidPressButtonStyle())
                 }
@@ -365,97 +369,70 @@ struct PhotoViewerView: View {
         }
     }
 
-    // MARK: - Gestures
-    private var magnificationGesture: some Gesture {
-        MagnificationGesture()
-            .onChanged { val in
-                scale = max(1.0, min(6.0, lastScale * val))
-            }
-            .onEnded { _ in
-                if scale < 1.05 {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) { resetZoom() }
-                } else {
-                    lastScale = scale
-                }
-            }
-    }
-
-    private func dragGesture(in size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 14)
-            .onChanged { val in
-                if scale > 1.05 {
-                    let maxX = (size.width * (scale - 1)) / 2
-                    let maxY = (size.height * (scale - 1)) / 2
-                    offset = CGSize(
-                        width: max(-maxX, min(maxX, lastOffset.width + val.translation.width)),
-                        height: max(-maxY, min(maxY, lastOffset.height + val.translation.height))
-                    )
-                } else if val.translation.height > 18 && abs(val.translation.height) > abs(val.translation.width) * 1.35 {
-                    dismissDragY = val.translation.height * 0.72
-                }
-            }
-            .onEnded { val in
-                if scale > 1.05 {
-                    lastOffset = offset
-                    return
-                }
-                if val.translation.height > 110 && abs(val.translation.height) > abs(val.translation.width) * 1.25 {
-                    onClose()
-                    return
-                }
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) { dismissDragY = 0 }
-
-                if abs(val.translation.width) > 46 && abs(val.translation.width) > abs(val.translation.height) * 1.2 {
-                    if val.translation.width < 0 && currentIndex < items.count - 1 {
-                        Haptics.light()
-                        resetZoom()
-                        isShowingOriginal = false
-                        currentIndex += 1
-                    } else if val.translation.width > 0 && currentIndex > 0 {
-                        Haptics.light()
-                        resetZoom()
-                        isShowingOriginal = false
-                        currentIndex -= 1
-                    }
-                }
-            }
-    }
-
-    private func resetZoom() {
-        scale = 1.0
-        lastScale = 1.0
-        offset = .zero
-        lastOffset = .zero
-        dismissDragY = 0
-    }
-
-    // MARK: - Image Loading & Actions
-    private func browseImageKind() -> String {
-        if isExternalDataSaver {
-            // External mode NEVER fetches original or heavy preview while browsing!
-            return "thumb"
-        }
-        return isShowingOriginal ? "original" : "preview"
-    }
-
+    // MARK: - Image Loading (LAN Auto-Original / External Thumbnail Data-Saver)
     private func loadCurrentImage() async {
         guard let asset = currentAsset else { return }
-        if isExternalDataSaver && isShowingOriginal {
-            isShowingOriginal = false
-        }
-        isLoadingImage = true
         visualRotation = 0
-        do {
-            let kind = browseImageKind()
-            let img = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: kind)
+
+        if isExternalDataSaver {
+            // External mode: strictly load thumbnail ONLY while browsing
             await MainActor.run {
-                self.loadedImage = img
-                self.isLoadingImage = false
+                isShowingOriginal = false
+                isLoadingOriginal = false
+                loadedImage = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "thumb")
+            }
+            do {
+                let thumb = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "thumb")
+                if !Task.isCancelled {
+                    await MainActor.run { loadedImage = thumb }
+                }
+            } catch {
+                if !Task.isCancelled {
+                    await MainActor.run { showToast("缩略图加载失败") }
+                }
+            }
+            return
+        }
+
+        // LAN mode: show cached original immediately, or show cached thumb as zero-flash placeholder while auto-fetching original!
+        if let cachedOrig = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "original") {
+            await MainActor.run {
+                loadedImage = cachedOrig
+                isShowingOriginal = true
+                isLoadingOriginal = false
+            }
+            return
+        }
+
+        let placeholder = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "thumb")
+        await MainActor.run {
+            loadedImage = placeholder
+            isShowingOriginal = false
+            isLoadingOriginal = true
+        }
+
+        do {
+            let orig = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original")
+            if !Task.isCancelled {
+                await MainActor.run {
+                    loadedImage = orig
+                    isShowingOriginal = true
+                    isLoadingOriginal = false
+                }
             }
         } catch {
-            await MainActor.run {
-                self.isLoadingImage = false
-                showToast("图片加载失败")
+            // Fallback to preview if original fails (e.g. unsupported RAW format)
+            if let preview = try? await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview"), !Task.isCancelled {
+                await MainActor.run {
+                    loadedImage = preview
+                    isShowingOriginal = false
+                    isLoadingOriginal = false
+                }
+            } else if !Task.isCancelled {
+                await MainActor.run {
+                    isLoadingOriginal = false
+                    showToast("原图加载失败")
+                }
             }
         }
     }
@@ -469,11 +446,12 @@ struct PhotoViewerView: View {
         do {
             let newId = try await HubAPI.shared.rotateOriginal(settings: settings, assetId: asset.id, angle: angle)
             onAssetReplaced(asset.id, newId)
-            let kind = browseImageKind()
+            let kind = isExternalDataSaver ? "thumb" : "original"
             let fresh = try await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind)
             await MainActor.run {
                 visualRotation = 0
                 loadedImage = fresh
+                isShowingOriginal = !isExternalDataSaver
                 isBusyAction = false
                 Haptics.success()
                 showToast("已旋转并更新 Immich 原图")
@@ -556,10 +534,11 @@ struct PhotoViewerView: View {
         do {
             let newId = try await HubAPI.shared.saveEditedOriginal(settings: settings, assetId: asset.id, imageData: data)
             onAssetReplaced(asset.id, newId)
-            let kind = browseImageKind()
+            let kind = isExternalDataSaver ? "thumb" : "original"
             let fresh = try await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind)
             await MainActor.run {
                 loadedImage = fresh
+                isShowingOriginal = !isExternalDataSaver
                 Haptics.success()
                 showToast("已替换 Immich 原图")
             }
