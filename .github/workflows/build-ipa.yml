@@ -69,8 +69,12 @@ jobs:
       - name: Verify embedded Info.plist version & package IPA
         run: |
           APP_PATH="build/Build/Products/Release-iphoneos/ImmichHub.app"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${APP_PATH}/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${APP_PATH}/Info.plist"
+          ACTUAL_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${APP_PATH}/Info.plist")
+          ACTUAL_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${APP_PATH}/Info.plist")
+          BONJOUR=$(/usr/libexec/PlistBuddy -c "Print :NSBonjourServices:0" "${APP_PATH}/Info.plist")
+          echo "Verified Info.plist: version=${ACTUAL_VER} build=${ACTUAL_BUILD} bonjour=${BONJOUR}"
+          test "${ACTUAL_VER}" = "${{ steps.ver.outputs.version }}"
+          test "${BONJOUR}" = "_immichhub._tcp"
           mkdir -p Payload
           cp -r "${APP_PATH}" Payload/
           IPA_NAME="ImmichHub-v${{ steps.ver.outputs.version }}.ipa"
