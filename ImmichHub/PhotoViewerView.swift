@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct PhotoViewerView: View {
     @Binding var items: [AssetItem]
@@ -23,6 +24,11 @@ struct PhotoViewerView: View {
     @State private var toastText: String?
     @State private var showHUD = true
 
+    // Live Text OCR state
+    @State private var recognizedText: String = ""
+    @State private var highlightLiveText = false
+    @State private var showOCRTextSheet = false
+
     @State private var sharePayload: SharePayload?
     @State private var showEditor = false
     @State private var editorSourceImage: UIImage?
@@ -33,17 +39,17 @@ struct PhotoViewerView: View {
         return items[currentIndex]
     }
 
-    /// External mode strictly uses thumbnails for browsing to save data;
-    /// LAN mode automatically loads full Originals;
-    /// Edit, Download, and Share ALWAYS use full Originals in all modes.
     private var isExternalDataSaver: Bool {
         settings.mode == .hubServer && settings.activeRoute == .external
     }
 
+    private var hasRecognizedText: Bool {
+        !recognizedText.isEmpty
+    }
+
     var body: some View {
         ZStack {
-            // Layer 1: True full-screen edge-to-edge ambient blurred background
-            // Covers notch area AND bottom home-indicator area 100% with overscan so zero black bars appear!
+            // Layer 1: Full-screen edge-to-edge ambient blurred background (covers notch + bottom bar)
             GeometryReader { full in
                 ZStack {
                     Color.black
@@ -57,7 +63,6 @@ struct PhotoViewerView: View {
                             .saturation(1.45)
                             .opacity(0.62)
                     }
-                    // Subtle neutral vignette so white Liquid Glass stays crisp on very bright photos
                     Color.black.opacity(0.24)
                 }
                 .frame(width: full.size.width, height: full.size.height)
@@ -66,12 +71,18 @@ struct PhotoViewerView: View {
             .ignoresSafeArea()
             .allowsHitTesting(false)
 
-            // Layer 2: Native UIScrollView photo canvas (edge-to-edge, simultaneous 2-finger pinch + pan, 1-finger pan)
+            // Layer 2: Native UIScrollView zoom/pan canvas with automatic Apple VisionKit Live Text OCR
             ZStack {
                 ZoomablePhotoView(
                     image: loadedImage,
                     assetKey: currentAsset?.id ?? "",
                     visualRotation: visualRotation,
+                    highlightLiveText: highlightLiveText,
+                    onLiveTextAnalyzed: { text in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            recognizedText = text
+                        }
+                    },
                     onSingleTap: {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             showHUD.toggle()
@@ -103,7 +114,7 @@ struct PhotoViewerView: View {
                 }
             }
 
-            // Layer 3: Floating iOS 27 Liquid Glass HUD (automatically respects iPhone 14 Plus notch & bottom safe area)
+            // Layer 3: Floating iOS 27 Liquid Glass HUD
             VStack(spacing: 0) {
                 if showHUD {
                     topBar
@@ -134,10 +145,15 @@ struct PhotoViewerView: View {
             }
         }
         .task(id: "\(currentAsset?.id ?? "")-\(isExternalDataSaver)") {
+            recognizedText = ""
+            highlightLiveText = false
             await loadCurrentImage()
         }
         .sheet(item: $sharePayload) { payload in
             ActivityView(activityItems: [payload.fileURL])
+        }
+        .sheet(isPresented: $showOCRTextSheet) {
+            OCRTextSheet(text: recognizedText)
         }
         .fullScreenCover(isPresented: $showEditor) {
             if let img = editorSourceImage, let asset = currentAsset {
@@ -158,7 +174,7 @@ struct PhotoViewerView: View {
         }
     }
 
-    // MARK: - iOS 27 Floating Top Bar
+    // MARK: - iOS 27 Floating Top Bar (Clean with Native Menu for Crop / Trash / Save / OCR)
     private var topBar: some View {
         HStack(spacing: 8) {
             Button {
@@ -168,12 +184,13 @@ struct PhotoViewerView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.white)
-                    .frame(width: 42, height: 42)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
                     .liquidGlassCircle()
             }
             .buttonStyle(LiquidPressButtonStyle())
 
-            // Center Counter & Name Lens
+            // Center Counter, Name & Status Lens
             HStack(spacing: 6) {
                 Text("\(min(currentIndex + 1, max(1, items.count))) / \(items.count)")
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
@@ -185,89 +202,145 @@ struct PhotoViewerView: View {
                     .foregroundColor(.white.opacity(0.76))
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if isExternalDataSaver {
+                    Text("省流")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(0.24), in: Capsule())
+                        .fixedSize()
+                } else if isLoadingOriginal {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(0.62)
+                } else if isShowingOriginal {
+                    Text("原图")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.22), in: Capsule())
+                        .fixedSize()
+                }
             }
             .padding(.horizontal, 13)
-            .frame(height: 42)
+            .frame(height: 44)
             .frame(maxWidth: .infinity)
             .liquidGlassCapsule()
 
-            // Right Unified Action Capsule: [Original/Data-Saver Status | Share | Download]
-            HStack(spacing: 2) {
-                if isExternalDataSaver {
-                    Button {
-                        Haptics.light()
-                        showToast("外网省流模式：浏览仅加载缩略图，编辑/下载/分享仍为原图")
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "leaf.fill")
-                                .font(.system(size: 11))
-                            Text("省流")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
-                        .padding(.horizontal, 10)
-                        .frame(height: 36)
-                    }
-                    .buttonStyle(LiquidPressButtonStyle())
-                } else {
-                    Button {
-                        Haptics.light()
-                        if isShowingOriginal, let img = loadedImage {
-                            let w = Int(img.size.width * img.scale)
-                            let h = Int(img.size.height * img.scale)
-                            showToast("局域网已自动加载原图 · \(w) × \(h)")
-                        } else {
-                            showToast("正在加载原图…")
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isLoadingOriginal {
-                                ProgressView().tint(.white).scaleEffect(0.65)
-                            }
-                            Text(isShowingOriginal ? "原图" : "加载")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(isShowingOriginal ? Color(red: 0.19, green: 0.82, blue: 0.35) : .white.opacity(0.85))
-                        .padding(.horizontal, 10)
-                        .frame(height: 36)
-                    }
-                    .buttonStyle(LiquidPressButtonStyle())
-                }
-
-                GlassDivider(height: 18)
-
+            // Live Text quick highlight pill (auto-appears whenever text is recognized in the photo!)
+            if hasRecognizedText {
                 Button {
-                    Task { await shareOriginal() }
+                    Haptics.light()
+                    highlightLiveText.toggle()
+                    showToast(highlightLiveText ? "已高亮图中文字，长按文字即可选取复制" : "已取消文字高亮（仍可直接长按文字选取）")
                 } label: {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 36, height: 36)
+                    Image(systemName: "text.viewfinder")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(highlightLiveText ? Color(red: 1.0, green: 0.84, blue: 0.04) : .white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                        .liquidGlassCircle(tint: highlightLiveText ? Color.yellow.opacity(0.24) : .clear)
                 }
                 .buttonStyle(LiquidPressButtonStyle())
-                .disabled(isBusyAction)
+                .transition(.scale.combined(with: .opacity))
+            }
 
-                GlassDivider(height: 18)
+            // Quick Share Original Circle
+            Button {
+                Task { await shareOriginal() }
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                    .liquidGlassCircle()
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(isBusyAction)
+
+            // Native iOS Menu (Crop, Trash, Save Original, Copy All OCR Text)
+            Menu {
+                if !isTrashMode {
+                    Button {
+                        Task { await openEditor() }
+                    } label: {
+                        Label("裁剪与翻转编辑", systemImage: "crop")
+                    }
+
+                    Button {
+                        Haptics.light()
+                        onOpenTrash()
+                    } label: {
+                        Label(trashCount > 0 ? "进入回收站 (\(trashCount))" : "进入回收站", systemImage: "clock.arrow.circlepath")
+                    }
+                }
 
                 Button {
                     Task { await saveOriginalToPhotos() }
                 } label: {
-                    Image(systemName: "arrow.down.to.line")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 36, height: 36)
+                    Label("保存原图到相册", systemImage: "arrow.down.to.line")
                 }
-                .buttonStyle(LiquidPressButtonStyle())
-                .disabled(isBusyAction)
+
+                if hasRecognizedText {
+                    Divider()
+                    Button {
+                        Haptics.light()
+                        highlightLiveText.toggle()
+                    } label: {
+                        Label(highlightLiveText ? "取消高亮文字" : "高亮图中可识别文字", systemImage: "text.viewfinder")
+                    }
+                    Button {
+                        Haptics.success()
+                        UIPasteboard.general.string = recognizedText
+                        showToast("已复制图中全部识别文字")
+                    } label: {
+                        Label("复制全部识别文字", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        Haptics.light()
+                        showOCRTextSheet = true
+                    } label: {
+                        Label("查看 / 选取识别结果", systemImage: "text.alignleft")
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    if isExternalDataSaver {
+                        showToast("外网省流模式：浏览用缩略图，编辑/下载/分享用原图")
+                    } else if let img = loadedImage {
+                        let w = Int(img.size.width * img.scale)
+                        let h = Int(img.size.height * img.scale)
+                        showToast("局域网原图 · \(w) × \(h)")
+                    }
+                } label: {
+                    Label(isExternalDataSaver ? "外网省流模式 (缩略图)" : "局域网无损原图", systemImage: isExternalDataSaver ? "leaf" : "sparkles")
+                }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                        .liquidGlassCircle()
+
+                    if !isTrashMode && trashCount > 0 {
+                        Circle()
+                            .fill(Color(red: 1.0, green: 0.27, blue: 0.23))
+                            .frame(width: 9, height: 9)
+                            .offset(x: -3, y: 3)
+                    }
+                }
             }
-            .padding(.horizontal, 4)
-            .frame(height: 42)
-            .liquidGlassCapsule()
-            .fixedSize()
         }
     }
 
-    // MARK: - iOS 27 Floating Liquid Glass Bottom Dock
+    // MARK: - iOS 27 Floating Liquid Glass Bottom Dock (Generous Full-Area Hit Targets!)
     private var bottomDock: some View {
         Group {
             if isTrashMode {
@@ -279,8 +352,9 @@ struct PhotoViewerView: View {
                         Label("恢复此图", systemImage: "arrow.uturn.backward.circle.fill")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
-                            .padding(.horizontal, 20)
-                            .frame(height: 48)
+                            .padding(.horizontal, 22)
+                            .frame(height: 52)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(LiquidPressButtonStyle())
 
@@ -293,108 +367,83 @@ struct PhotoViewerView: View {
                         Label("永久删除", systemImage: "trash.fill")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
-                            .padding(.horizontal, 20)
-                            .frame(height: 48)
+                            .padding(.horizontal, 22)
+                            .frame(height: 52)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(LiquidPressButtonStyle())
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 58)
+                .padding(.horizontal, 6)
+                .frame(height: 62)
                 .liquidGlassCapsule()
             } else {
-                HStack(spacing: 10) {
-                    HStack(spacing: 2) {
-                        Button {
-                            Haptics.medium()
-                            if let a = currentAsset { onDelete(a) }
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
-                                .frame(width: 48, height: 48)
-                        }
-                        .buttonStyle(LiquidPressButtonStyle())
-
-                        GlassDivider()
-
-                        Button {
-                            Task { await quickRotate(angle: 270) }
-                        } label: {
-                            Image(systemName: "rotate.left")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 46, height: 48)
-                        }
-                        .buttonStyle(LiquidPressButtonStyle())
-                        .disabled(isBusyAction)
-
-                        Button {
-                            Task { await quickRotate(angle: 90) }
-                        } label: {
-                            Image(systemName: "rotate.right")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 46, height: 48)
-                        }
-                        .buttonStyle(LiquidPressButtonStyle())
-                        .disabled(isBusyAction)
-
-                        GlassDivider()
-
-                        Button {
-                            Task { await openEditor() }
-                        } label: {
-                            Image(systemName: "crop")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 46, height: 48)
-                        }
-                        .buttonStyle(LiquidPressButtonStyle())
-                        .disabled(isBusyAction)
-
-                        GlassDivider()
-
-                        Button {
-                            Haptics.light()
-                            onRefresh()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 48, height: 48)
-                        }
-                        .buttonStyle(LiquidPressButtonStyle())
-                    }
-                    .padding(.horizontal, 6)
-                    .frame(height: 58)
-                    .liquidGlassCapsule()
-
-                    // Detached iOS 27 Liquid Glass lens to jump straight into Recently Deleted (Trash)
+                // Spacious 4-button dock: Wide Delete | Rotate L & R | Wide Refresh
+                // Every button has an explicit full-bounds .contentShape so taps NEVER miss!
+                HStack(spacing: 4) {
                     Button {
-                        Haptics.light()
-                        onOpenTrash()
+                        Haptics.medium()
+                        if let a = currentAsset { onDelete(a) }
                     } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 58, height: 58)
-                                .liquidGlassCircle()
-
-                            if trashCount > 0 {
-                                Text(trashCount > 99 ? "99+" : "\(trashCount)")
-                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color(red: 1.0, green: 0.27, blue: 0.23), in: Capsule())
-                                    .offset(x: 2, y: -2)
-                            }
+                        HStack(spacing: 6) {
+                            Image(systemName: "trash.fill")
+                                .font(.system(size: 17, weight: .semibold))
+                            Text("删除")
+                                .font(.system(size: 15, weight: .semibold))
                         }
+                        .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                        .frame(minWidth: 102, height: 52)
+                        .background(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
+
+                    GlassDivider()
+
+                    Button {
+                        Task { await quickRotate(angle: 270) }
+                    } label: {
+                        Image(systemName: "rotate.left")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 54, height: 52)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(LiquidPressButtonStyle())
-                    .accessibilityLabel("进入回收站")
+                    .disabled(isBusyAction)
+
+                    Button {
+                        Task { await quickRotate(angle: 90) }
+                    } label: {
+                        Image(systemName: "rotate.right")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 54, height: 52)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(LiquidPressButtonStyle())
+                    .disabled(isBusyAction)
+
+                    GlassDivider()
+
+                    Button {
+                        Haptics.light()
+                        onRefresh()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 16, weight: .semibold))
+                            Text("刷新")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(minWidth: 96, height: 52)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
                 }
+                .padding(.horizontal, 6)
+                .frame(height: 62)
+                .liquidGlassCapsule()
             }
         }
     }
@@ -405,7 +454,6 @@ struct PhotoViewerView: View {
         visualRotation = 0
 
         if isExternalDataSaver {
-            // External mode: strictly load thumbnail ONLY while browsing
             await MainActor.run {
                 isShowingOriginal = false
                 isLoadingOriginal = false
@@ -424,7 +472,6 @@ struct PhotoViewerView: View {
             return
         }
 
-        // LAN mode: show cached original immediately, or show cached thumb as zero-flash placeholder while auto-fetching original!
         if let cachedOrig = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "original") {
             await MainActor.run {
                 loadedImage = cachedOrig
@@ -451,7 +498,6 @@ struct PhotoViewerView: View {
                 }
             }
         } catch {
-            // Fallback to preview if original fails (e.g. unsupported RAW format)
             if let preview = try? await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview"), !Task.isCancelled {
                 await MainActor.run {
                     loadedImage = preview
@@ -495,7 +541,6 @@ struct PhotoViewerView: View {
         }
     }
 
-    /// Always fetches full Original for Sharing (even in External Data-Saver mode).
     private func shareOriginal() async {
         guard let asset = currentAsset, !isBusyAction else { return }
         Haptics.light()
@@ -516,7 +561,6 @@ struct PhotoViewerView: View {
         }
     }
 
-    /// Always fetches full Original for Downloading to Photos (even in External Data-Saver mode).
     private func saveOriginalToPhotos() async {
         guard let asset = currentAsset, !isBusyAction else { return }
         Haptics.light()
@@ -538,7 +582,6 @@ struct PhotoViewerView: View {
         }
     }
 
-    /// Always fetches full Original for Editing (even in External Data-Saver mode).
     private func openEditor() async {
         guard let asset = currentAsset, !isBusyAction else { return }
         Haptics.light()
@@ -589,5 +632,41 @@ struct PhotoViewerView: View {
                 }
             }
         }
+    }
+}
+
+/// Sheet allowing easy viewing, partial selection, or one-tap copying of all recognized text.
+private struct OCRTextSheet: View {
+    let text: String
+    @Environment(\.dismiss) var dismiss
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text)
+                    .font(.body)
+                    .foregroundColor(.white)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(18)
+            }
+            .background(Color(white: 0.08).ignoresSafeArea())
+            .navigationTitle("识别到的文字")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(copied ? "已复制 ✓" : "全部复制") {
+                        UIPasteboard.general.string = text
+                        Haptics.success()
+                        copied = true
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }

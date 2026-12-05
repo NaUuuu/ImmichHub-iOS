@@ -1,13 +1,17 @@
 import SwiftUI
 import UIKit
+import VisionKit
 
-/// Native UIKit UIScrollView photo canvas providing Apple Photos-grade simultaneous
-/// 2-finger pinch-to-zoom + 2-finger pan, 1-finger inertial pan when zoomed,
-/// tap-point double-tap zoom, single-tap HUD toggle, and 1x swipe prev/next/dismiss.
+/// Native UIKit UIScrollView photo canvas with built-in Apple VisionKit Live Text (OCR).
+/// Supports simultaneous 2-finger pinch + pan, 1-finger inertial pan, tap-point double-tap zoom,
+/// automatic multi-language text recognition, direct long-press text selection & copy,
+/// and 1x swipe prev/next/dismiss without interfering with text selection.
 struct ZoomablePhotoView: UIViewRepresentable {
     let image: UIImage?
     let assetKey: String
     let visualRotation: Double
+    let highlightLiveText: Bool
+    let onLiveTextAnalyzed: (String) -> Void
     let onSingleTap: () -> Void
     let onSwipeLeft: () -> Void
     let onSwipeRight: () -> Void
@@ -29,8 +33,9 @@ struct ZoomablePhotoView: UIViewRepresentable {
         context.coordinator.parent = self
         let assetChanged = (uiView.currentAssetKey != assetKey)
         uiView.currentAssetKey = assetKey
-        uiView.setImage(image, resetZoom: assetChanged)
+        uiView.setImage(image, assetKey: assetKey, resetZoom: assetChanged)
         uiView.setVisualRotation(visualRotation)
+        uiView.setLiveTextHighlighted(highlightLiveText)
     }
 
     final class ZoomContainerView: UIView, UIScrollViewDelegate {
@@ -39,6 +44,12 @@ struct ZoomablePhotoView: UIViewRepresentable {
         weak var coordinator: Coordinator?
         var currentAssetKey: String = ""
         private var lastBoundsSize: CGSize = .zero
+
+        // Apple VisionKit Live Text (iOS 16+ Neural Engine multi-language OCR)
+        private var liveTextInteraction: ImageAnalysisInteraction?
+        private var liveTextAnalyzer: ImageAnalyzer?
+        private var liveTextTask: Task<Void, Never>?
+        private var lastAnalyzedSignature: String = ""
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -62,6 +73,18 @@ struct ZoomablePhotoView: UIViewRepresentable {
             imageView.backgroundColor = .clear
             imageView.isUserInteractionEnabled = true
 
+            if ImageAnalyzer.isSupported {
+                let analyzer = ImageAnalyzer()
+                let interaction = ImageAnalysisInteraction()
+                // .automatic enables direct long-press text selection, copy, translate, lookup, and QR/URL detection
+                interaction.preferredInteractionTypes = .automatic
+                // Keep VisionKit's own floating corner button hidden so it never overlaps our iOS 27 Liquid Glass HUD
+                interaction.isSupplementaryInterfaceHidden = true
+                imageView.addInteraction(interaction)
+                self.liveTextAnalyzer = analyzer
+                self.liveTextInteraction = interaction
+            }
+
             scrollView.addSubview(imageView)
             addSubview(scrollView)
         }
@@ -70,14 +93,37 @@ struct ZoomablePhotoView: UIViewRepresentable {
             fatalError("init(coder:) has not been implemented")
         }
 
+        deinit {
+            liveTextTask?.cancel()
+        }
+
+        var hasActiveTextSelection: Bool {
+            liveTextInteraction?.hasActiveTextSelection ?? false
+        }
+
+        func hasInteractiveText(at pointInScrollView: CGPoint) -> Bool {
+            guard let interaction = liveTextInteraction else { return false }
+            let ptInImg = scrollView.convert(pointInScrollView, to: imageView)
+            return interaction.hasInteractiveItem(at: ptInImg)
+        }
+
+        func setLiveTextHighlighted(_ highlighted: Bool) {
+            guard let interaction = liveTextInteraction else { return }
+            if interaction.selectableItemsHighlighted != highlighted {
+                interaction.selectableItemsHighlighted = highlighted
+            }
+        }
+
         func setupGestures(coordinator: Coordinator) {
             let doubleTap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
             doubleTap.numberOfTapsRequired = 2
+            doubleTap.delegate = coordinator
             scrollView.addGestureRecognizer(doubleTap)
 
             let singleTap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
             singleTap.numberOfTapsRequired = 1
             singleTap.require(toFail: doubleTap)
+            singleTap.delegate = coordinator
             scrollView.addGestureRecognizer(singleTap)
 
             let swipeLeft = UISwipeGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleSwipe(_:)))
@@ -106,21 +152,64 @@ struct ZoomablePhotoView: UIViewRepresentable {
             }
         }
 
-        func setImage(_ img: UIImage?, resetZoom: Bool) {
+        func setImage(_ img: UIImage?, assetKey: String, resetZoom: Bool) {
             let oldSize = imageView.image?.size ?? .zero
             let newSize = img?.size ?? .zero
             imageView.image = img
-            // Only reset zoom when switching to a different asset (NOT when upgrading thumb -> original of same asset!)
+
             if resetZoom {
                 relayoutImage(resetZoom: true)
+                liveTextInteraction?.analysis = nil
+                liveTextInteraction?.selectableItemsHighlighted = false
+                lastAnalyzedSignature = ""
             } else if oldSize == .zero && newSize != .zero {
                 relayoutImage(resetZoom: true)
             } else if newSize != .zero {
-                // Keep current zoom & pan while swapping in higher-res original!
                 let oldAspect = oldSize.height > 0 ? (oldSize.width / oldSize.height) : 0
                 let newAspect = newSize.height > 0 ? (newSize.width / newSize.height) : 0
                 if abs(oldAspect - newAspect) > 0.05 {
                     relayoutImage(resetZoom: false)
+                }
+            }
+
+            // Trigger automatic on-device VisionKit OCR whenever a new or higher-resolution image arrives
+            if let img = img {
+                let sig = "\(assetKey)|\(Int(img.size.width * img.scale))x\(Int(img.size.height * img.scale))"
+                if sig != lastAnalyzedSignature {
+                    lastAnalyzedSignature = sig
+                    runLiveTextAnalysis(on: img, expectedSignature: sig)
+                }
+            } else {
+                liveTextTask?.cancel()
+                liveTextInteraction?.analysis = nil
+                lastAnalyzedSignature = ""
+            }
+        }
+
+        private func runLiveTextAnalysis(on image: UIImage, expectedSignature: String) {
+            guard let analyzer = liveTextAnalyzer, let interaction = liveTextInteraction else { return }
+            liveTextTask?.cancel()
+            liveTextTask = Task { [weak self] in
+                // Small debounce when upgrading thumb -> original so rapid swipes stay effortless
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if Task.isCancelled { return }
+                let config = ImageAnalyzer.Configuration([.text, .machineReadableCode])
+                do {
+                    let analysis = try await analyzer.analyze(image, configuration: config)
+                    if Task.isCancelled { return }
+                    await MainActor.run {
+                        guard let self, self.lastAnalyzedSignature == expectedSignature else { return }
+                        interaction.analysis = analysis
+                        interaction.preferredInteractionTypes = .automatic
+                        let text = analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.coordinator?.parent.onLiveTextAnalyzed(text)
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        await MainActor.run {
+                            self?.coordinator?.parent.onLiveTextAnalyzed("")
+                        }
+                    }
                 }
             }
         }
@@ -177,7 +266,6 @@ struct ZoomablePhotoView: UIViewRepresentable {
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             centerImageView()
-            // Allow smooth panning in both axes whenever zoomed in
             let zoomed = scrollView.zoomScale > 1.02
             scrollView.alwaysBounceHorizontal = zoomed
             scrollView.alwaysBounceVertical = zoomed
@@ -193,11 +281,17 @@ struct ZoomablePhotoView: UIViewRepresentable {
         }
 
         @objc func handleSingleTap(_ gr: UITapGestureRecognizer) {
+            guard let c = container else { return }
+            // Do not hide HUD while user is actively selecting or tapping detected Live Text / QR links
+            let pt = gr.location(in: c.scrollView)
+            if c.hasActiveTextSelection || c.hasInteractiveText(at: pt) {
+                return
+            }
             parent.onSingleTap()
         }
 
         @objc func handleDoubleTap(_ gr: UITapGestureRecognizer) {
-            guard let c = container else { return }
+            guard let c = container, !c.hasActiveTextSelection else { return }
             let sv = c.scrollView
             if sv.zoomScale > 1.05 {
                 sv.setZoomScale(1.0, animated: true)
@@ -212,7 +306,7 @@ struct ZoomablePhotoView: UIViewRepresentable {
         }
 
         @objc func handleSwipe(_ gr: UISwipeGestureRecognizer) {
-            guard let c = container, c.scrollView.zoomScale <= 1.02 else { return }
+            guard let c = container, c.scrollView.zoomScale <= 1.02, !c.hasActiveTextSelection else { return }
             switch gr.direction {
             case .left:
                 parent.onSwipeLeft()
@@ -225,18 +319,24 @@ struct ZoomablePhotoView: UIViewRepresentable {
             }
         }
 
-        // Only allow 1x swipe gestures when NOT zoomed in so zoomed panning is never hijacked
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let c = container else { return true }
             if gestureRecognizer is UISwipeGestureRecognizer {
-                return c.scrollView.zoomScale <= 1.02
+                return c.scrollView.zoomScale <= 1.02 && !c.hasActiveTextSelection
+            }
+            if let tap = gestureRecognizer as? UITapGestureRecognizer {
+                let pt = tap.location(in: c.scrollView)
+                if c.hasActiveTextSelection || c.hasInteractiveText(at: pt) {
+                    return false
+                }
             }
             return true
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             if gestureRecognizer is UISwipeGestureRecognizer {
-                return (container?.scrollView.zoomScale ?? 1.0) <= 1.02
+                guard let c = container else { return false }
+                return c.scrollView.zoomScale <= 1.02 && !c.hasActiveTextSelection
             }
             return false
         }
