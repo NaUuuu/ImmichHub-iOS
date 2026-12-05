@@ -50,7 +50,12 @@ final class NetworkRouteManager: ObservableObject {
 
         settings.activeRoute = .discovering
         let pref = settings.routePreference
-        let cachedLAN = HubSettings.normalizeURL(settings.hubLANURL)
+        // Discard any previously cached IPv6 URL (e.g. link-local fe80::) so we always resolve IPv4 on LAN
+        var cachedLAN = HubSettings.normalizeURL(settings.hubLANURL)
+        if Self.isIPv6URL(cachedLAN) {
+            cachedLAN = ""
+            settings.hubLANURL = ""
+        }
         let extURL = HubSettings.normalizeURL(settings.hubExternalURL)
 
         // 1. Explicit External-Only or Cellular network -> go directly to External URL
@@ -77,10 +82,10 @@ final class NetworkRouteManager: ObservableObject {
         // 3. Zero-config LAN discovery: run Bonjour (_immichhub._tcp) and UDP broadcast concurrently
         if let discovered = await discoverOnLAN(timeoutSeconds: 2.2) {
             let discoveredURL = HubSettings.normalizeURL(discovered.url)
-            if !discoveredURL.isEmpty, let health = await probeHealth(baseURL: discoveredURL, timeout: 1.8) {
+            if !discoveredURL.isEmpty, !Self.isIPv6URL(discoveredURL), let health = await probeHealth(baseURL: discoveredURL, timeout: 1.8) {
                 applyHealthResult(settings: settings, baseURL: discoveredURL, health: health, kind: .lan)
                 return
-            } else if !discoveredURL.isEmpty {
+            } else if !discoveredURL.isEmpty, !Self.isIPv6URL(discoveredURL) {
                 settings.hubLANURL = discoveredURL
                 if let ext = discovered.externalURL, !ext.isEmpty {
                     settings.hubExternalURL = HubSettings.normalizeURL(ext)
@@ -237,7 +242,13 @@ final class NetworkRouteManager: ObservableObject {
         }
     }
 
-    // MARK: - Bonjour / mDNS Discovery (_immichhub._tcp)
+    private static func isIPv6URL(_ urlString: String) -> Bool {
+        if urlString.contains("[") || urlString.contains("]") { return true }
+        if let host = URL(string: urlString)?.host, host.contains(":") { return true }
+        return false
+    }
+
+    // MARK: - Bonjour / mDNS Discovery (_immichhub._tcp, IPv4 Only)
     private func discoverViaBonjour(timeoutSeconds: Double) async -> DiscoveryHit? {
         await withCheckedContinuation { continuation in
             let queue = DispatchQueue(label: "com.immichhub.bonjour")
@@ -262,15 +273,18 @@ final class NetworkRouteManager: ObservableObject {
             browser.browseResultsChangedHandler = { results, _ in
                 for result in results {
                     if case .bonjour(let txt) = result.metadata {
-                        let ip = txt["ip"]
-                        let portStr = txt["port"]
-                        if let ip, !ip.isEmpty, let portStr, !portStr.isEmpty {
+                        if let ip = txt["ip"], !ip.isEmpty, !ip.contains(":"),
+                           let portStr = txt["port"], !portStr.isEmpty {
                             complete(DiscoveryHit(url: "http://\(ip):\(portStr)", externalURL: nil))
                             return
                         }
                     }
-                    // Resolve endpoint IP & port via NWConnection if TXT wasn't present
-                    let conn = NWConnection(to: result.endpoint, using: .tcp)
+                    // Force IPv4-only TCP resolution so link-local IPv6 (fe80::) is never picked
+                    let tcpParams = NWParameters.tcp
+                    if let ipOpts = tcpParams.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+                        ipOpts.version = .v4
+                    }
+                    let conn = NWConnection(to: result.endpoint, using: tcpParams)
                     lock.lock()
                     if finished { lock.unlock(); return }
                     activeConnections.append(conn)
@@ -279,10 +293,16 @@ final class NetworkRouteManager: ObservableObject {
                         if case .ready = state,
                            let remote = conn.currentPath?.remoteEndpoint,
                            case .hostPort(let host, let port) = remote {
-                            let hostStr = "\(host)".components(separatedBy: "%").first ?? ""
-                            if !hostStr.isEmpty {
-                                let formattedHost = hostStr.contains(":") ? "[\(hostStr)]" : hostStr
-                                complete(DiscoveryHit(url: "http://\(formattedHost):\(port.rawValue)", externalURL: nil))
+                            if case .ipv4(let ipv4) = host {
+                                let ip = ipv4.debugDescription.components(separatedBy: "%").first ?? ""
+                                if !ip.isEmpty && !ip.contains(":") {
+                                    complete(DiscoveryHit(url: "http://\(ip):\(port.rawValue)", externalURL: nil))
+                                }
+                            } else {
+                                let hostStr = "\(host)".components(separatedBy: "%").first ?? ""
+                                if !hostStr.isEmpty && !hostStr.contains(":") {
+                                    complete(DiscoveryHit(url: "http://\(hostStr):\(port.rawValue)", externalURL: nil))
+                                }
                             }
                         }
                     }
