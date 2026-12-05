@@ -11,26 +11,29 @@ struct AsyncAssetImage: View {
     @State private var failed = false
 
     var body: some View {
-        Group {
-            if let img = image {
-                Image(uiImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
-                    .transition(.opacity.animation(.easeOut(duration: 0.18)))
-            } else if failed {
-                ZStack {
-                    Color(white: 0.12)
+        GeometryReader { geo in
+            ZStack {
+                if let img = image {
+                    Image(uiImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .transition(.opacity.animation(.easeOut(duration: 0.2)))
+                } else if failed {
+                    Color(white: 0.11)
                     Image(systemName: "exclamationmark.triangle")
-                        .foregroundColor(.red.opacity(0.8))
+                        .foregroundColor(.red.opacity(0.75))
                         .font(.title3)
-                }
-            } else {
-                ZStack {
-                    Color(white: 0.09)
+                } else {
+                    Color(white: 0.08)
                     ProgressView()
-                        .tint(.white.opacity(0.5))
+                        .tint(.white.opacity(0.45))
+                        .scaleEffect(0.85)
                 }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
         .task(id: "\(assetId)-\(kind)-\(refreshToken)-\(settings.normalizedBaseURL)") {
             await load()

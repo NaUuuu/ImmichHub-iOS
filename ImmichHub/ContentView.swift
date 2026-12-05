@@ -35,12 +35,18 @@ struct ContentView: View {
 
     private var gridColumns: [GridItem] {
         let count = max(2, min(4, settings.gridColumns))
-        return Array(repeating: GridItem(.flexible(), spacing: 6), count: count)
+        return Array(repeating: GridItem(.flexible(), spacing: 8), count: count)
     }
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            // Deep OLED canvas with subtle ambient top sheen
+            LinearGradient(
+                colors: [Color(white: 0.05), .black, .black],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
 
             // Main Grid Scroll Area
             Group {
@@ -51,28 +57,46 @@ struct ContentView: View {
                 }
             }
 
-            // Floating Top Liquid Glass Bar
-            VStack {
+            // Progressive Top Status-Bar Blur Shield (iOS 27 Glass Depth)
+            VStack(spacing: 0) {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.76), location: 0.0),
+                        .init(color: .black.opacity(0.32), location: 0.55),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 118)
+                .allowsHitTesting(false)
+                Spacer()
+            }
+            .ignoresSafeArea(edges: .top)
+
+            // Floating iOS 27 Liquid Glass Chrome
+            VStack(spacing: 0) {
                 topBar
                     .padding(.horizontal, 12)
                     .padding(.top, 6)
+
                 Spacer()
 
                 if let msg = toastMessage {
                     Text(msg)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
-                        .padding(.bottom, activeTab == .trash && trashSelectMode ? 8 : 16)
-                        .transition(.opacity)
+                        .liquidGlassCapsule()
+                        .padding(.bottom, activeTab == .trash && trashSelectMode ? 10 : 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 if activeTab == .trash && (trashSelectMode || !selectedTrashIds.isEmpty) {
                     trashActionDock
                         .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
         }
@@ -144,20 +168,20 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Floating Top Bar
+    // MARK: - iOS 27 Floating Liquid Glass Top Bar
     private var topBar: some View {
         HStack(spacing: 8) {
-            // Segmented Pill: Random | Recently Deleted
+            // Left: Segmented Optical Glass Pill
             HStack(spacing: 2) {
                 tabPillButton(title: "随机", count: randomAssets.count, tab: .random)
-                tabPillButton(title: "最近删除", count: trashTotal, tab: .trash)
+                tabPillButton(title: "回收站", count: trashTotal, tab: .trash)
             }
             .padding(4)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
+            .liquidGlassCapsule()
 
             Spacer(minLength: 4)
 
+            // Right: Action Lenses
             if activeTab == .random {
                 Button {
                     Haptics.light()
@@ -165,7 +189,7 @@ struct ContentView: View {
                 } label: {
                     HStack(spacing: 5) {
                         if isLoadingRandom {
-                            ProgressView().tint(.white).scaleEffect(0.8)
+                            ProgressView().tint(.white).scaleEffect(0.78)
                         } else {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 13.5, weight: .semibold))
@@ -175,72 +199,75 @@ struct ContentView: View {
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 14)
-                    .frame(height: 40)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
+                    .frame(height: 42)
+                    .liquidGlassCapsule()
                 }
+                .buttonStyle(LiquidPressButtonStyle())
                 .disabled(isLoadingRandom)
             } else {
                 Button {
                     Haptics.light()
-                    trashSelectMode.toggle()
-                    if !trashSelectMode { selectedTrashIds.removeAll() }
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                        trashSelectMode.toggle()
+                        if !trashSelectMode { selectedTrashIds.removeAll() }
+                    }
                 } label: {
                     Text(trashSelectMode ? "完成" : "多选")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .frame(height: 40)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
+                        .padding(.horizontal, 13)
+                        .frame(height: 42)
+                        .liquidGlassCapsule()
                 }
+                .buttonStyle(LiquidPressButtonStyle())
 
                 Button {
                     Haptics.medium()
                     showEmptyTrashAlert = true
                 } label: {
                     Image(systemName: "trash.slash")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.red)
-                        .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.8))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                        .frame(width: 42, height: 42)
+                        .liquidGlassCircle()
                 }
+                .buttonStyle(LiquidPressButtonStyle())
             }
 
             Button {
                 Haptics.light()
                 showSettings = true
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Circle()
                         .fill(routeBadgeColor)
                         .frame(width: 7, height: 7)
-                    Image(systemName: "gearshape")
+                        .shadow(color: routeBadgeColor.opacity(0.8), radius: 4)
+                    Image(systemName: "gearshape.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(.white)
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 40)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
+                .padding(.horizontal, 12)
+                .frame(height: 42)
+                .liquidGlassCapsule()
             }
+            .buttonStyle(LiquidPressButtonStyle())
         }
     }
 
     private var routeBadgeColor: Color {
         switch settings.activeRoute {
-        case .lan: return .green
-        case .external: return .blue
+        case .lan: return Color(red: 0.19, green: 0.82, blue: 0.35)
+        case .external: return Color(red: 0.04, green: 0.52, blue: 1.0)
         case .discovering: return .orange
-        case .offline: return .red
+        case .offline: return Color(red: 1.0, green: 0.27, blue: 0.23)
         }
     }
 
     private func tabPillButton(title: String, count: Int, tab: MainTab) -> some View {
         Button {
             Haptics.light()
-            withAnimation(.easeInOut(duration: 0.18)) {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                 activeTab = tab
             }
             if tab == .trash {
@@ -249,31 +276,37 @@ struct ContentView: View {
         } label: {
             HStack(spacing: 4) {
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                 Text("\(count)")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(.white.opacity(activeTab == tab ? 0.22 : 0.10), in: Capsule())
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(.white.opacity(activeTab == tab ? 0.24 : 0.10), in: Capsule())
             }
-            .foregroundColor(activeTab == tab ? .white : .white.opacity(0.65))
+            .foregroundColor(activeTab == tab ? .white : .white.opacity(0.62))
             .padding(.horizontal, 11)
-            .frame(height: 32)
-            .background(activeTab == tab ? .white.opacity(0.20) : .clear, in: Capsule())
+            .frame(height: 34)
+            .background(
+                activeTab == tab
+                    ? AnyShapeStyle(.white.opacity(0.22))
+                    : AnyShapeStyle(.clear),
+                in: Capsule()
+            )
         }
+        .buttonStyle(LiquidPressButtonStyle(scale: 0.95))
     }
 
-    // MARK: - Random Gallery Grid
+    // MARK: - Overlap-Free Uniform Squircle Photo Grid (Random)
     private var randomGridView: some View {
         ScrollView {
             if let err = errorMessage, randomAssets.isEmpty {
-                VStack(spacing: 14) {
+                VStack(spacing: 16) {
                     Image(systemName: "wifi.exclamationmark")
-                        .font(.system(size: 38))
+                        .font(.system(size: 40, weight: .light))
                         .foregroundColor(.orange)
                     Text(err)
                         .font(.subheadline)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(.white.opacity(0.7))
                         .multilineTextAlignment(.center)
                     HStack(spacing: 12) {
                         Button("自动搜索") {
@@ -283,54 +316,38 @@ struct ContentView: View {
                                 await refreshTrashCount()
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule(tint: .blue.opacity(0.35))
+                        .buttonStyle(LiquidPressButtonStyle())
+
                         Button("服务器设置") { showSettings = true }
-                            .buttonStyle(.bordered)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .liquidGlassCapsule()
+                            .buttonStyle(LiquidPressButtonStyle())
                     }
                 }
-                .padding(.top, 140)
+                .padding(.top, 160)
                 .padding(.horizontal, 28)
             } else if randomAssets.isEmpty && !isLoadingRandom {
                 Text("暂无图片，点击右上角刷新抽取")
-                    .foregroundColor(.secondary)
-                    .padding(.top, 160)
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.45))
+                    .padding(.top, 170)
             } else {
-                LazyVGrid(columns: gridColumns, spacing: 6) {
+                LazyVGrid(columns: gridColumns, spacing: 8) {
                     ForEach(Array(randomAssets.enumerated()), id: \.element.id) { idx, item in
-                        ZStack(alignment: .topTrailing) {
-                            AsyncAssetImage(assetId: item.id, kind: "thumb", contentMode: .fill, refreshToken: refreshToken)
-                                .frame(minWidth: 0, maxWidth: .infinity)
-                                .aspectRatio(0.78, contentMode: .fill)
-                                .clipped()
-                                .cornerRadius(14)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14)
-                                        .stroke(.white.opacity(0.12), lineWidth: 0.6)
-                                )
-                                .onTapGesture {
-                                    viewerIsTrash = false
-                                    viewerIndex = idx
-                                    viewerOpen = true
-                                }
-
-                            Button {
-                                Haptics.medium()
-                                deleteRandomAsset(item)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .frame(width: 26, height: 26)
-                                    .background(.ultraThinMaterial, in: Circle())
-                                    .overlay(Circle().stroke(.white.opacity(0.28), lineWidth: 0.6))
-                            }
-                            .padding(6)
-                        }
+                        randomTile(item: item, index: idx)
                     }
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 8)
                 .padding(.top, 60)
-                .padding(.bottom, 30)
+                .padding(.bottom, 36)
             }
         }
         .refreshable {
@@ -338,84 +355,70 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Recently Deleted / Trash Grid
+    /// Strict-bounds tile: Color.clear locks exact cell width/height BEFORE image loads so tiles NEVER overlap or stack!
+    private func randomTile(item: AssetItem, index: Int) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return Color(white: 0.08)
+            .aspectRatio(0.76, contentMode: .fit)
+            .overlay {
+                AsyncAssetImage(assetId: item.id, kind: "thumb", contentMode: .fill, refreshToken: refreshToken)
+            }
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.24), .white.opacity(0.06)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.65
+                )
+            )
+            .contentShape(shape)
+            .onTapGesture {
+                Haptics.light()
+                viewerIsTrash = false
+                viewerIndex = index
+                viewerOpen = true
+            }
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    Haptics.medium()
+                    deleteRandomAsset(item)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 28, height: 28)
+                        .liquidGlassCircle()
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.84))
+                .padding(7)
+            }
+    }
+
+    // MARK: - Overlap-Free Recently Deleted / Trash Grid
     private var trashGridView: some View {
         ScrollView {
             if trashAssets.isEmpty && !isLoadingTrash {
-                VStack(spacing: 10) {
+                VStack(spacing: 12) {
                     Image(systemName: "trash")
-                        .font(.system(size: 36))
-                        .foregroundColor(.secondary)
+                        .font(.system(size: 38, weight: .light))
+                        .foregroundColor(.white.opacity(0.35))
                     Text("最近删除为空")
-                        .foregroundColor(.secondary)
+                        .font(.subheadline)
+                        .foregroundColor(.white.opacity(0.48))
                 }
-                .padding(.top, 160)
+                .padding(.top, 170)
             } else {
-                LazyVGrid(columns: gridColumns, spacing: 6) {
+                LazyVGrid(columns: gridColumns, spacing: 8) {
                     ForEach(Array(trashAssets.enumerated()), id: \.element.id) { idx, item in
-                        let isSelected = selectedTrashIds.contains(item.id)
-                        ZStack {
-                            AsyncAssetImage(assetId: item.id, kind: "thumb", contentMode: .fill, refreshToken: refreshToken)
-                                .frame(minWidth: 0, maxWidth: .infinity)
-                                .aspectRatio(0.78, contentMode: .fill)
-                                .clipped()
-                                .cornerRadius(14)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14)
-                                        .stroke(isSelected ? Color.blue : .white.opacity(0.14), lineWidth: isSelected ? 3 : 0.6)
-                                )
-                                .scaleEffect(isSelected ? 0.95 : 1.0)
-                                .animation(.spring(response: 0.2), value: isSelected)
-                                .onTapGesture {
-                                    if trashSelectMode {
-                                        toggleTrashSelection(item.id)
-                                    } else {
-                                        viewerIsTrash = true
-                                        viewerIndex = idx
-                                        viewerOpen = true
-                                    }
-                                }
-
-                            VStack {
-                                HStack {
-                                    Spacer()
-                                    Button {
-                                        Haptics.light()
-                                        if !trashSelectMode { trashSelectMode = true }
-                                        toggleTrashSelection(item.id)
-                                    } label: {
-                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                            .font(.system(size: 22))
-                                            .foregroundColor(isSelected ? .blue : .white.opacity(0.85))
-                                            .background(Circle().fill(.black.opacity(0.35)))
-                                    }
-                                    .padding(7)
-                                }
-                                Spacer()
-                                if !trashSelectMode {
-                                    HStack {
-                                        Spacer()
-                                        Button {
-                                            Haptics.medium()
-                                            Task { await restoreTrash(ids: [item.id]) }
-                                        } label: {
-                                            Text("恢复")
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                                .foregroundColor(.white)
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 5)
-                                                .background(Color.green.opacity(0.65), in: Capsule())
-                                        }
-                                        .padding(7)
-                                    }
-                                }
-                            }
-                        }
+                        trashTile(item: item, index: idx)
                     }
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 8)
                 .padding(.top, 60)
-                .padding(.bottom, 96)
+                .padding(.bottom, 100)
 
                 if trashHasMore {
                     Button {
@@ -426,10 +429,11 @@ struct ContentView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white)
                             .padding(.horizontal, 24)
-                            .padding(.vertical, 10)
-                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.vertical, 11)
+                            .liquidGlassCapsule()
                     }
-                    .padding(.bottom, 90)
+                    .buttonStyle(LiquidPressButtonStyle())
+                    .padding(.bottom, 96)
                 }
             }
         }
@@ -438,9 +442,69 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Trash Multi-Select Bottom Dock
+    private func trashTile(item: AssetItem, index: Int) -> some View {
+        let isSelected = selectedTrashIds.contains(item.id)
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return Color(white: 0.08)
+            .aspectRatio(0.76, contentMode: .fit)
+            .overlay {
+                AsyncAssetImage(assetId: item.id, kind: "thumb", contentMode: .fill, refreshToken: refreshToken)
+            }
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    isSelected ? Color(red: 0.04, green: 0.52, blue: 1.0) : .white.opacity(0.18),
+                    lineWidth: isSelected ? 3 : 0.65
+                )
+            )
+            .contentShape(shape)
+            .scaleEffect(isSelected ? 0.95 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: isSelected)
+            .onTapGesture {
+                Haptics.light()
+                if trashSelectMode {
+                    toggleTrashSelection(item.id)
+                } else {
+                    viewerIsTrash = true
+                    viewerIndex = index
+                    viewerOpen = true
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    Haptics.light()
+                    if !trashSelectMode { trashSelectMode = true }
+                    toggleTrashSelection(item.id)
+                } label: {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 22))
+                        .foregroundColor(isSelected ? Color(red: 0.04, green: 0.52, blue: 1.0) : .white.opacity(0.88))
+                        .background(Circle().fill(.black.opacity(0.38)))
+                }
+                .padding(7)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !trashSelectMode {
+                    Button {
+                        Haptics.medium()
+                        Task { await restoreTrash(ids: [item.id]) }
+                    } label: {
+                        Text("恢复")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5.5)
+                            .liquidGlassCapsule(tint: Color.green.opacity(0.38))
+                    }
+                    .buttonStyle(LiquidPressButtonStyle())
+                    .padding(7)
+                }
+            }
+    }
+
+    // MARK: - Trash Multi-Select Floating Liquid Glass Dock
     private var trashActionDock: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button {
                 Haptics.light()
                 if selectedTrashIds.count == trashAssets.count {
@@ -453,10 +517,11 @@ struct ContentView: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 14)
-                    .frame(height: 40)
+                    .frame(height: 44)
             }
+            .buttonStyle(LiquidPressButtonStyle())
 
-            Divider().frame(height: 20).background(.white.opacity(0.25))
+            GlassDivider()
 
             Button {
                 Haptics.medium()
@@ -465,13 +530,14 @@ struct ContentView: View {
             } label: {
                 Text("恢复 (\(selectedTrashIds.count))")
                     .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(.green)
+                    .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
                     .padding(.horizontal, 14)
-                    .frame(height: 40)
+                    .frame(height: 44)
             }
+            .buttonStyle(LiquidPressButtonStyle())
             .disabled(selectedTrashIds.isEmpty)
 
-            Divider().frame(height: 20).background(.white.opacity(0.25))
+            GlassDivider()
 
             Button {
                 Haptics.medium()
@@ -479,16 +545,16 @@ struct ContentView: View {
             } label: {
                 Text("永久删除")
                     .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(.red)
+                    .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
                     .padding(.horizontal, 14)
-                    .frame(height: 40)
+                    .frame(height: 44)
             }
+            .buttonStyle(LiquidPressButtonStyle())
             .disabled(selectedTrashIds.isEmpty)
         }
         .padding(.horizontal, 8)
-        .frame(height: 52)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.9))
+        .frame(height: 56)
+        .liquidGlassCapsule()
     }
 
     // MARK: - Data Operations
@@ -634,11 +700,13 @@ struct ContentView: View {
     }
 
     private func showToast(_ text: String) {
-        withAnimation { toastMessage = text }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { toastMessage = text }
         Task {
             try? await Task.sleep(nanoseconds: 2_300_000_000)
             await MainActor.run {
-                if toastMessage == text { withAnimation { toastMessage = nil } }
+                if toastMessage == text {
+                    withAnimation { toastMessage = nil }
+                }
             }
         }
     }
@@ -668,9 +736,14 @@ struct SettingsSheet: View {
                         HStack {
                             Text("当前状态")
                             Spacer()
-                            Text(settings.activeRoute.label)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(settings.activeRoute == .lan ? .green : (settings.activeRoute == .external ? .blue : .orange))
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(settings.activeRoute == .lan ? Color.green : (settings.activeRoute == .external ? Color.blue : Color.orange))
+                                    .frame(width: 8, height: 8)
+                                Text(settings.activeRoute == .external ? "外网 (省流模式)" : settings.activeRoute.label)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(settings.activeRoute == .lan ? .green : (settings.activeRoute == .external ? .blue : .orange))
+                            }
                         }
                         if !settings.activeResolvedURL.isEmpty {
                             HStack {
@@ -704,7 +777,7 @@ struct SettingsSheet: View {
                     } header: {
                         Text("自动发现与内外网切换")
                     } footer: {
-                        Text("在局域网 Wi-Fi 下自动通过 Bonjour / UDP 发现并连接电脑端；切换到移动网络或离开局域网时自动切换至外网转发链接。")
+                        Text("局域网 Wi-Fi 下自动发现 IPv4 服务端并浏览高清预览；外网模式下自动切换缩略图浏览节省流量，仅在编辑、下载或分享时获取原图。")
                     }
 
                     Section {

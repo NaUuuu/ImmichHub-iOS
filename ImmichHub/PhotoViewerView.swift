@@ -19,6 +19,7 @@ struct PhotoViewerView: View {
     @State private var isBusyAction = false
     @State private var visualRotation: Double = 0
     @State private var toastText: String?
+    @State private var showHUD = true
 
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
@@ -36,40 +37,56 @@ struct PhotoViewerView: View {
         return items[currentIndex]
     }
 
+    /// External mode strictly uses thumbnails for browsing to save data;
+    /// full originals are ONLY fetched for explicit Edit, Download, or Share actions.
+    private var isExternalDataSaver: Bool {
+        settings.mode == .hubServer && settings.activeRoute == .external
+    }
+
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            // Ambient blurred background matching current photo
-            if let img = loadedImage {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
+        GeometryReader { screen in
+            let dismissProgress = min(1.0, max(0.0, dismissDragY / 260.0))
+            ZStack {
+                Color.black
+                    .opacity(1.0 - dismissProgress * 0.45)
                     .ignoresSafeArea()
-                    .blur(radius: 42)
-                    .opacity(0.42)
-            }
 
-            // Main zoomable image
-            GeometryReader { geo in
+                // Strictly bounded Ambient Color-Bleed Background (NEVER expands ZStack width!)
+                if let img = loadedImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: screen.size.width, height: screen.size.height + screen.safeAreaInsets.top + screen.safeAreaInsets.bottom)
+                        .clipped()
+                        .blur(radius: 56)
+                        .saturation(1.45)
+                        .opacity(0.42 * (1.0 - dismissProgress))
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+
+                // Strictly screen-bounded foreground image (ZERO overflow on iPhone 14 Plus!)
                 ZStack {
                     if let img = loadedImage {
                         Image(uiImage: img)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
-                            .frame(width: geo.size.width, height: geo.size.height)
+                            .frame(maxWidth: screen.size.width, maxHeight: screen.size.height)
                             .rotationEffect(.degrees(visualRotation))
-                            .scaleEffect(scale)
+                            .scaleEffect(scale * (1.0 - dismissProgress * 0.14))
                             .offset(x: offset.width, y: offset.height + dismissDragY)
                             .animation(.spring(response: 0.28, dampingFraction: 0.82), value: visualRotation)
                     } else {
-                        ProgressView().tint(.white).scaleEffect(1.2)
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(1.2)
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: screen.size.width, height: screen.size.height)
+                .clipped()
                 .contentShape(Rectangle())
                 .gesture(magnificationGesture)
-                .gesture(dragGesture(in: geo.size))
+                .simultaneousGesture(dragGesture(in: screen.size))
                 .onTapGesture(count: 2) {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                         if scale > 1.05 {
@@ -80,34 +97,47 @@ struct PhotoViewerView: View {
                         }
                     }
                 }
-            }
-            .ignoresSafeArea()
-
-            // Top Floating Glass Bar
-            VStack {
-                topBar
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                Spacer()
-
-                if let msg = toastText {
-                    Text(msg)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
-                        .padding(.bottom, 10)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                .onTapGesture(count: 1) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showHUD.toggle()
+                    }
                 }
 
-                bottomDock
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 14)
+                // Floating iOS 27 Liquid Glass HUD Overlays (Strictly bounded to screen width)
+                VStack(spacing: 0) {
+                    if showHUD {
+                        topBar
+                            .padding(.horizontal, 14)
+                            .padding(.top, 8)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    Spacer()
+
+                    if let msg = toastText {
+                        Text(msg)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .liquidGlassCapsule()
+                            .padding(.bottom, 12)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    if showHUD {
+                        bottomDock
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 12)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .frame(width: screen.size.width, height: screen.size.height)
             }
+            .frame(width: screen.size.width, height: screen.size.height)
+            .clipped()
         }
-        .task(id: "\(currentAsset?.id ?? "")-\(isShowingOriginal)") {
+        .task(id: "\(currentAsset?.id ?? "")-\(isShowingOriginal)-\(isExternalDataSaver)") {
             await loadCurrentImage()
         }
         .sheet(item: $sharePayload) { payload in
@@ -132,85 +162,139 @@ struct PhotoViewerView: View {
         }
     }
 
-    // MARK: - Top Bar
+    // MARK: - iOS 27 Floating Top Bar (Compact for 428pt iPhone 14 Plus)
     private var topBar: some View {
         HStack(spacing: 8) {
-            glassCircleButton(systemName: "xmark") {
+            Button {
+                Haptics.light()
                 onClose()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 42, height: 42)
+                    .liquidGlassCircle()
             }
+            .buttonStyle(LiquidPressButtonStyle())
 
+            // Center Counter & Name Lens
             HStack(spacing: 6) {
                 Text("\(min(currentIndex + 1, max(1, items.count))) / \(items.count)")
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
                     .foregroundColor(.white)
-                Text("·").foregroundColor(.white.opacity(0.35))
+                    .fixedSize()
+                Text("·").foregroundColor(.white.opacity(0.32))
                 Text(currentAsset?.displayName ?? "")
-                    .font(.system(size: 13))
-                    .foregroundColor(.white.opacity(0.75))
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.white.opacity(0.76))
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 13)
             .frame(height: 42)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
+            .frame(maxWidth: .infinity)
+            .liquidGlassCapsule()
 
-            Spacer(minLength: 4)
+            // Right Unified Action Capsule: [Original/Data-Saver | Share | Download]
+            HStack(spacing: 2) {
+                if isExternalDataSaver {
+                    Button {
+                        Haptics.light()
+                        showToast("外网省流模式：浏览仅加载缩略图，编辑/下载/分享仍为原图")
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "leaf.fill")
+                                .font(.system(size: 11))
+                            Text("省流")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                    }
+                    .buttonStyle(LiquidPressButtonStyle())
+                } else {
+                    Button {
+                        Haptics.light()
+                        isShowingOriginal = true
+                        showToast("正在加载未压缩原图…")
+                    } label: {
+                        Text(isShowingOriginal ? "原图✓" : "原图")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(isShowingOriginal ? Color(red: 0.19, green: 0.82, blue: 0.35) : .white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 36)
+                    }
+                    .buttonStyle(LiquidPressButtonStyle())
+                }
 
-            Button {
-                Haptics.light()
-                isShowingOriginal = true
-                showToast("正在加载未压缩原图…")
-            } label: {
-                Text(isShowingOriginal ? "原图 ✓" : "原图")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(isShowingOriginal ? .green : .white)
-                    .padding(.horizontal, 12)
-                    .frame(height: 42)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
+                GlassDivider(height: 18)
+
+                Button {
+                    Task { await shareOriginal() }
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+                .disabled(isBusyAction)
+
+                GlassDivider(height: 18)
+
+                Button {
+                    Task { await saveOriginalToPhotos() }
+                } label: {
+                    Image(systemName: "arrow.down.to.line")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+                .disabled(isBusyAction)
             }
-
-            glassCircleButton(systemName: "square.and.arrow.up", disabled: isBusyAction) {
-                Task { await shareOriginal() }
-            }
-
-            glassCircleButton(systemName: "arrow.down.to.line", disabled: isBusyAction) {
-                Task { await saveOriginalToPhotos() }
-            }
+            .padding(.horizontal, 4)
+            .frame(height: 42)
+            .liquidGlassCapsule()
+            .fixedSize()
         }
     }
 
-    // MARK: - Bottom Dock (Browse-Mode Rotate Directly Here!)
+    // MARK: - iOS 27 Floating Liquid Glass Bottom Dock
     private var bottomDock: some View {
         Group {
             if isTrashMode {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     Button {
                         Haptics.medium()
                         if let a = currentAsset { onRestore(a) }
                     } label: {
-                        Label("恢复此图", systemImage: "arrow.uturn.backward.circle")
+                        Label("恢复此图", systemImage: "arrow.uturn.backward.circle.fill")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.green)
-                            .padding(.horizontal, 18)
-                            .frame(height: 46)
+                            .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                            .padding(.horizontal, 20)
+                            .frame(height: 48)
                     }
-                    Divider().frame(height: 22).background(.white.opacity(0.25))
+                    .buttonStyle(LiquidPressButtonStyle())
+
+                    GlassDivider()
+
                     Button {
                         Haptics.medium()
                         showPermDeleteAlert = true
                     } label: {
-                        Label("永久删除", systemImage: "trash")
+                        Label("永久删除", systemImage: "trash.fill")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.red)
-                            .padding(.horizontal, 18)
-                            .frame(height: 46)
+                            .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                            .padding(.horizontal, 20)
+                            .frame(height: 48)
                     }
+                    .buttonStyle(LiquidPressButtonStyle())
                 }
                 .padding(.horizontal, 8)
-                .frame(height: 56)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.9))
+                .frame(height: 58)
+                .liquidGlassCapsule()
             } else {
                 HStack(spacing: 2) {
                     Button {
@@ -218,80 +302,67 @@ struct PhotoViewerView: View {
                         if let a = currentAsset { onDelete(a) }
                     } label: {
                         Image(systemName: "trash")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundColor(.red)
-                            .frame(width: 48, height: 46)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                            .frame(width: 52, height: 48)
                     }
+                    .buttonStyle(LiquidPressButtonStyle())
 
-                    Divider().frame(height: 22).background(.white.opacity(0.22))
+                    GlassDivider()
 
-                    // Direct browse-mode Rotate CCW 90° on Immich original
                     Button {
                         Task { await quickRotate(angle: 270) }
                     } label: {
                         Image(systemName: "rotate.left")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundColor(.white)
-                            .frame(width: 46, height: 46)
+                            .frame(width: 50, height: 48)
                     }
+                    .buttonStyle(LiquidPressButtonStyle())
                     .disabled(isBusyAction)
 
-                    // Direct browse-mode Rotate CW 90° on Immich original
                     Button {
                         Task { await quickRotate(angle: 90) }
                     } label: {
                         Image(systemName: "rotate.right")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundColor(.white)
-                            .frame(width: 46, height: 46)
+                            .frame(width: 50, height: 48)
                     }
+                    .buttonStyle(LiquidPressButtonStyle())
                     .disabled(isBusyAction)
 
-                    Divider().frame(height: 22).background(.white.opacity(0.22))
+                    GlassDivider()
 
-                    // Full Crop / Flip Edit Mode
                     Button {
                         Task { await openEditor() }
                     } label: {
                         Image(systemName: "crop")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundColor(.white)
-                            .frame(width: 48, height: 46)
+                            .frame(width: 50, height: 48)
                     }
+                    .buttonStyle(LiquidPressButtonStyle())
                     .disabled(isBusyAction)
 
-                    Divider().frame(height: 22).background(.white.opacity(0.22))
+                    GlassDivider()
 
-                    // Refresh random batch
                     Button {
                         Haptics.light()
                         onRefresh()
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundColor(.white)
-                            .frame(width: 48, height: 46)
+                            .frame(width: 52, height: 48)
                     }
+                    .buttonStyle(LiquidPressButtonStyle())
                 }
                 .padding(.horizontal, 8)
-                .frame(height: 56)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.25), lineWidth: 0.9))
+                .frame(height: 58)
+                .liquidGlassCapsule()
             }
         }
-    }
-
-    private func glassCircleButton(systemName: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 42, height: 42)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.8))
-        }
-        .disabled(disabled)
-        .opacity(disabled ? 0.5 : 1)
     }
 
     // MARK: - Gestures
@@ -302,7 +373,7 @@ struct PhotoViewerView: View {
             }
             .onEnded { _ in
                 if scale < 1.05 {
-                    withAnimation(.spring()) { resetZoom() }
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) { resetZoom() }
                 } else {
                     lastScale = scale
                 }
@@ -310,7 +381,7 @@ struct PhotoViewerView: View {
     }
 
     private func dragGesture(in size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 12)
+        DragGesture(minimumDistance: 14)
             .onChanged { val in
                 if scale > 1.05 {
                     let maxX = (size.width * (scale - 1)) / 2
@@ -319,8 +390,8 @@ struct PhotoViewerView: View {
                         width: max(-maxX, min(maxX, lastOffset.width + val.translation.width)),
                         height: max(-maxY, min(maxY, lastOffset.height + val.translation.height))
                     )
-                } else if val.translation.height > 20 && abs(val.translation.height) > abs(val.translation.width) * 1.4 {
-                    dismissDragY = val.translation.height * 0.6
+                } else if val.translation.height > 18 && abs(val.translation.height) > abs(val.translation.width) * 1.35 {
+                    dismissDragY = val.translation.height * 0.72
                 }
             }
             .onEnded { val in
@@ -328,13 +399,13 @@ struct PhotoViewerView: View {
                     lastOffset = offset
                     return
                 }
-                if val.translation.height > 110 && abs(val.translation.height) > abs(val.translation.width) * 1.3 {
+                if val.translation.height > 110 && abs(val.translation.height) > abs(val.translation.width) * 1.25 {
                     onClose()
                     return
                 }
-                withAnimation(.spring()) { dismissDragY = 0 }
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) { dismissDragY = 0 }
 
-                if abs(val.translation.width) > 48 && abs(val.translation.width) > abs(val.translation.height) * 1.2 {
+                if abs(val.translation.width) > 46 && abs(val.translation.width) > abs(val.translation.height) * 1.2 {
                     if val.translation.width < 0 && currentIndex < items.count - 1 {
                         Haptics.light()
                         resetZoom()
@@ -358,13 +429,24 @@ struct PhotoViewerView: View {
         dismissDragY = 0
     }
 
-    // MARK: - Actions
+    // MARK: - Image Loading & Actions
+    private func browseImageKind() -> String {
+        if isExternalDataSaver {
+            // External mode NEVER fetches original or heavy preview while browsing!
+            return "thumb"
+        }
+        return isShowingOriginal ? "original" : "preview"
+    }
+
     private func loadCurrentImage() async {
         guard let asset = currentAsset else { return }
+        if isExternalDataSaver && isShowingOriginal {
+            isShowingOriginal = false
+        }
         isLoadingImage = true
         visualRotation = 0
         do {
-            let kind = isShowingOriginal ? "original" : "preview"
+            let kind = browseImageKind()
             let img = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: kind)
             await MainActor.run {
                 self.loadedImage = img
@@ -387,7 +469,7 @@ struct PhotoViewerView: View {
         do {
             let newId = try await HubAPI.shared.rotateOriginal(settings: settings, assetId: asset.id, angle: angle)
             onAssetReplaced(asset.id, newId)
-            let kind = isShowingOriginal ? "original" : "preview"
+            let kind = browseImageKind()
             let fresh = try await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind)
             await MainActor.run {
                 visualRotation = 0
@@ -405,11 +487,12 @@ struct PhotoViewerView: View {
         }
     }
 
+    /// Always fetches full Original for Sharing (even in External Data-Saver mode).
     private func shareOriginal() async {
         guard let asset = currentAsset, !isBusyAction else { return }
         Haptics.light()
         isBusyAction = true
-        showToast("正在下载原图准备分享…")
+        showToast("正在获取原图用于分享…")
         do {
             let (data, mime) = try await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "original")
             let url = try OriginalFileHelper.writeTempFile(data: data, suggestedName: asset.displayName, mime: mime)
@@ -425,11 +508,12 @@ struct PhotoViewerView: View {
         }
     }
 
+    /// Always fetches full Original for Downloading to Photos (even in External Data-Saver mode).
     private func saveOriginalToPhotos() async {
         guard let asset = currentAsset, !isBusyAction else { return }
         Haptics.light()
         isBusyAction = true
-        showToast("正在保存原图到相册…")
+        showToast("正在下载原图到相册…")
         do {
             let (data, _) = try await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "original")
             try await OriginalFileHelper.saveToPhotos(data: data, filename: asset.displayName)
@@ -446,11 +530,12 @@ struct PhotoViewerView: View {
         }
     }
 
+    /// Always fetches full Original for Editing (even in External Data-Saver mode).
     private func openEditor() async {
         guard let asset = currentAsset, !isBusyAction else { return }
         Haptics.light()
         isBusyAction = true
-        showToast("正在加载原图进入裁剪…")
+        showToast("正在加载原图进入编辑…")
         do {
             let img = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original")
             await MainActor.run {
@@ -471,7 +556,8 @@ struct PhotoViewerView: View {
         do {
             let newId = try await HubAPI.shared.saveEditedOriginal(settings: settings, assetId: asset.id, imageData: data)
             onAssetReplaced(asset.id, newId)
-            let fresh = try await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: "preview")
+            let kind = browseImageKind()
+            let fresh = try await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind)
             await MainActor.run {
                 loadedImage = fresh
                 Haptics.success()
@@ -485,7 +571,7 @@ struct PhotoViewerView: View {
     }
 
     private func showToast(_ text: String) {
-        withAnimation { toastText = text }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { toastText = text }
         Task {
             try? await Task.sleep(nanoseconds: 2_300_000_000)
             await MainActor.run {
@@ -497,7 +583,7 @@ struct PhotoViewerView: View {
     }
 }
 
-// MARK: - Lightweight Native Crop / Flip / Rotate Editor Sheet
+// MARK: - Native Crop / Flip / Rotate Editor Sheet
 struct PhotoEditorSheet: View {
     let sourceImage: UIImage
     let assetName: String
@@ -525,6 +611,7 @@ struct PhotoEditorSheet: View {
                             Image(uiImage: previewImage)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
+                                .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
                                 .overlay {
                                     GeometryReader { imgGeo in
                                         let w = imgGeo.size.width * (1 - cropInsetX * 2)
@@ -537,6 +624,7 @@ struct PhotoEditorSheet: View {
                                 }
                         }
                         .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
                     }
                     .padding(.horizontal, 12)
 
@@ -549,7 +637,7 @@ struct PhotoEditorSheet: View {
                             Text("上下裁边").font(.caption).foregroundColor(.secondary).frame(width: 56, alignment: .leading)
                             Slider(value: $cropInsetY, in: 0...0.4)
                         }
-                        HStack(spacing: 12) {
+                        HStack(spacing: 8) {
                             Button("↺ 左旋") { rotationSteps = (rotationSteps + 3) % 4 }
                             Button("↻ 右旋") { rotationSteps = (rotationSteps + 1) % 4 }
                             Button("⇄ 水平") { flipH.toggle() }
@@ -559,11 +647,12 @@ struct PhotoEditorSheet: View {
                                 cropInsetX = 0; cropInsetY = 0
                             }
                         }
+                        .font(.caption.weight(.semibold))
                         .buttonStyle(.bordered)
                         .tint(.white)
                     }
                     .padding()
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    .liquidGlassRounded(22)
                     .padding(.horizontal)
                 }
             }
