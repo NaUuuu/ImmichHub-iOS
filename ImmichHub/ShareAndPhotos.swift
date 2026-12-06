@@ -47,12 +47,12 @@ enum OriginalFileHelper {
         return target
     }
 
-    static func saveToPhotos(data: Data, filename: String) async throws {
+    static func saveToPhotos(data: Data, filename: String, mime: String = "image/jpeg") async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw NSError(domain: "ImmichHub", code: 1, userInfo: [NSLocalizedDescriptionKey: "未授予相册写入权限"])
         }
-        let tempURL = try writeTempFile(data: data, suggestedName: filename, mime: "image/jpeg")
+        let tempURL = try writeTempFile(data: data, suggestedName: filename, mime: mime)
         try await PHPhotoLibrary.shared().performChanges {
             let req = PHAssetCreationRequest.forAsset()
             req.addResource(with: .photo, fileURL: tempURL, options: nil)

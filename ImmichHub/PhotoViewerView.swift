@@ -32,6 +32,7 @@ struct PhotoViewerView: View {
     @State private var sharePayload: SharePayload?
     @State private var showEditor = false
     @State private var editorSourceImage: UIImage?
+    @State private var showMatting = false
     @State private var showPermDeleteAlert = false
 
     private var currentAsset: AssetItem? {
@@ -162,6 +163,11 @@ struct PhotoViewerView: View {
                 }
             }
         }
+        .fullScreenCover(isPresented: $showMatting) {
+            if let asset = currentAsset {
+                PhotoMattingSheet(asset: asset, initialPreview: loadedImage)
+            }
+        }
         .alert("永久删除此图片？", isPresented: $showPermDeleteAlert) {
             Button("取消", role: .cancel) {}
             Button("永久删除", role: .destructive) {
@@ -278,6 +284,17 @@ struct PhotoViewerView: View {
             // Native iOS Menu (Crop, Trash, Save Original, Copy All OCR Text)
             Menu {
                 if !isTrashMode {
+                    Button {
+                        Haptics.light()
+                        if settings.mode == .hubServer {
+                            showMatting = true
+                        } else {
+                            showToast("AI 智能去背由电脑端 GPU 加速，请在设置中切换到「ImmichHub 服务」模式")
+                        }
+                    } label: {
+                        Label("AI 智能去背 (透明 PNG)", systemImage: "wand.and.stars")
+                    }
+
                     Button {
                         Task { await openEditor() }
                     } label: {

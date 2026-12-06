@@ -355,10 +355,87 @@ final class HubAPI {
         return parsed?.count ?? 0
     }
 
+    // MARK: - Smart GPU Matting (BiRefNet + SAM 2.1 on Desktop Hub)
+    func mattingInit(settings: HubSettings, assetId: String) async throws -> MattingInitResponse {
+        var req = try makeRequest(settings: settings, path: "/api/matting/init/\(assetId)", method: "POST")
+        req.timeoutInterval = 120
+        let (data, resp) = try await session.data(for: req)
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode(MattingInitResponse.self, from: data)
+    }
+
+    func mattingRefine(
+        settings: HubSettings,
+        sessionId: String,
+        mode: String,
+        points: [CGPoint],
+        radius: Double
+    ) async throws -> MattingStepResponse {
+        let ptsPayload: [[String: Double]] = points.map { ["x": Double($0.x), "y": Double($0.y)] }
+        var req = try makeRequest(settings: settings, path: "/api/matting/refine", method: "POST", jsonBody: [
+            "session_id": sessionId,
+            "mode": mode,
+            "points": ptsPayload,
+            "radius": radius
+        ])
+        req.timeoutInterval = 60
+        let (data, resp) = try await session.data(for: req)
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode(MattingStepResponse.self, from: data)
+    }
+
+    func mattingStep(settings: HubSettings, action: String, sessionId: String) async throws -> MattingStepResponse {
+        var req = try makeRequest(settings: settings, path: "/api/matting/\(action)", method: "POST", jsonBody: [
+            "session_id": sessionId
+        ])
+        req.timeoutInterval = 30
+        let (data, resp) = try await session.data(for: req)
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode(MattingStepResponse.self, from: data)
+    }
+
+    func mattingClose(settings: HubSettings, sessionId: String) async {
+        guard let req = try? makeRequest(settings: settings, path: "/api/matting/close", method: "POST", jsonBody: [
+            "session_id": sessionId
+        ]) else { return }
+        _ = try? await session.data(for: req)
+    }
+
+    func mattingExportPNG(settings: HubSettings, sessionId: String, assetId: String, name: String) async throws -> Data {
+        var req = try makeRequest(settings: settings, path: "/api/matting/export", method: "POST", jsonBody: [
+            "session_id": sessionId,
+            "asset_id": assetId,
+            "action": "download",
+            "name": name
+        ])
+        req.timeoutInterval = 90
+        let (data, resp) = try await session.data(for: req)
+        try validateHTTP(resp, data)
+        return data
+    }
+
+    func mattingSaveToImmich(settings: HubSettings, sessionId: String, assetId: String, name: String) async throws -> MattingSaveResponse {
+        var req = try makeRequest(settings: settings, path: "/api/matting/export", method: "POST", jsonBody: [
+            "session_id": sessionId,
+            "asset_id": assetId,
+            "action": "save_immich",
+            "name": name
+        ])
+        req.timeoutInterval = 90
+        let (data, resp) = try await session.data(for: req)
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode(MattingSaveResponse.self, from: data)
+    }
+
     // MARK: - Helpers
     private func validateHTTP(_ response: URLResponse, _ data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }
         if http.statusCode < 200 || http.statusCode >= 300 {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let detail = (obj["detail"] as? String) ?? (obj["error"] as? String),
+               !detail.isEmpty {
+                throw HubAPIError.httpError(http.statusCode, detail)
+            }
             let msg = String(data: data.prefix(300), encoding: .utf8) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             throw HubAPIError.httpError(http.statusCode, msg)
         }
