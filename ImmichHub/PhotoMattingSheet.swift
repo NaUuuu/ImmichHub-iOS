@@ -316,6 +316,8 @@ private final class MattingScrollView: UIScrollView {
 
 private struct MattingInteractiveCanvas: UIViewRepresentable {
     let displayImage: UIImage
+    let ghostOriginalImage: UIImage?
+    let showGhostUnderlay: Bool
     let backdropUIColor: UIColor? // nil = transparent checkerboard
     let isPanOnlyMode: Bool
     let isDrawingEnabled: Bool
@@ -369,6 +371,13 @@ private struct MattingInteractiveCanvas: UIViewRepresentable {
         bgView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         container.addSubview(bgView)
 
+        // Subtle ghosted original underlay (Windows Photos style) so removed regions remain faintly visible while editing!
+        let ghostView = UIImageView()
+        ghostView.contentMode = .scaleToFill
+        ghostView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        ghostView.alpha = showGhostUnderlay ? 0.28 : 0.0
+        container.addSubview(ghostView)
+
         let imgView = UIImageView()
         imgView.contentMode = .scaleToFill
         imgView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -384,6 +393,7 @@ private struct MattingInteractiveCanvas: UIViewRepresentable {
         context.coordinator.scrollView = sv
         context.coordinator.containerView = container
         context.coordinator.bgView = bgView
+        context.coordinator.ghostView = ghostView
         context.coordinator.imageView = imgView
         context.coordinator.strokeView = strokeView
         return sv
@@ -395,6 +405,13 @@ private struct MattingInteractiveCanvas: UIViewRepresentable {
 
         sv.panGestureRecognizer.minimumNumberOfTouches = isPanOnlyMode ? 1 : 2
         coord.bgView?.backgroundColor = backdropUIColor ?? CheckerPatternCache.patternColor
+        coord.ghostView?.image = ghostOriginalImage
+        let targetGhostAlpha: CGFloat = showGhostUnderlay ? 0.28 : 0.0
+        if let gv = coord.ghostView, abs(gv.alpha - targetGhostAlpha) > 0.01 {
+            UIView.animate(withDuration: 0.18) {
+                gv.alpha = targetGhostAlpha
+            }
+        }
         coord.imageView?.image = displayImage
 
         if let st = coord.strokeView {
@@ -437,6 +454,7 @@ private struct MattingInteractiveCanvas: UIViewRepresentable {
         weak var scrollView: UIScrollView?
         var containerView: UIView?
         var bgView: UIView?
+        var ghostView: UIImageView?
         var imageView: UIImageView?
         var strokeView: MattingStrokeOverlayView?
 
@@ -468,6 +486,7 @@ private struct MattingInteractiveCanvas: UIViewRepresentable {
             container.transform = .identity
             container.frame = CGRect(origin: .zero, size: fitSize)
             bgView?.frame = container.bounds
+            ghostView?.frame = container.bounds
             imageView?.frame = container.bounds
             strokeView?.frame = container.bounds
             sv.contentSize = fitSize
@@ -580,6 +599,7 @@ struct PhotoMattingSheet: View {
     @State private var isCustomBg = false
     @State private var applyBgOnExport = true
     @State private var manualRadius: Double = 0.024
+    @State private var isPreviewResult = false // false = Windows Photos style faint ghost underlay for easy adjustment; true = pure final result preview
     @State private var showOriginal = false
     @State private var canUndo = false
     @State private var canRedo = false
@@ -697,17 +717,34 @@ struct PhotoMattingSheet: View {
             .frame(maxWidth: .infinity)
             .liquidGlassCapsule()
 
+            // Toggle: Ghost Edit View (faint original in removed areas) vs Pure Result Preview
+            Button {
+                Haptics.light()
+                showOriginal = false
+                isPreviewResult.toggle()
+            } label: {
+                Text(isPreviewResult ? "成品" : "透视")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(isPreviewResult ? Color(red: 0.36, green: 0.78, blue: 1.0) : .white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 40)
+                    .contentShape(Capsule())
+                    .liquidGlassCapsule(tint: isPreviewResult ? Color.blue.opacity(0.26) : .clear)
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(sessionId == nil)
+
             // Compare Original toggle
             Button {
                 Haptics.light()
                 showOriginal.toggle()
             } label: {
-                Image(systemName: showOriginal ? "eye.fill" : "eye")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(showOriginal ? Color(red: 0.36, green: 0.76, blue: 1.0) : .white)
-                    .frame(width: 42, height: 42)
+                Image(systemName: showOriginal ? "photo.fill" : "photo")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(showOriginal ? Color(red: 1.0, green: 0.84, blue: 0.04) : .white)
+                    .frame(width: 40, height: 40)
                     .contentShape(Circle())
-                    .liquidGlassCircle(tint: showOriginal ? Color.blue.opacity(0.24) : .clear)
+                    .liquidGlassCircle(tint: showOriginal ? Color.yellow.opacity(0.24) : .clear)
             }
             .buttonStyle(LiquidPressButtonStyle())
             .disabled(sessionId == nil)
@@ -769,6 +806,8 @@ struct PhotoMattingSheet: View {
             if let displayImg = (showOriginal ? baseImage : (cutoutImage ?? baseImage)) {
                 MattingInteractiveCanvas(
                     displayImage: displayImg,
+                    ghostOriginalImage: baseImage,
+                    showGhostUnderlay: !isPreviewResult && !showOriginal && cutoutImage != nil,
                     backdropUIColor: currentBackdropUIColor,
                     isPanOnlyMode: toolMode == .pan,
                     isDrawingEnabled: sessionId != nil && !isInitializing && !isBusy,
@@ -856,6 +895,9 @@ struct PhotoMattingSheet: View {
                                 Haptics.light()
                                 isCustomBg = false
                                 selectedBgHex = preset.hex
+                                if !preset.hex.isEmpty {
+                                    isPreviewResult = true
+                                }
                             } label: {
                                 ZStack {
                                     if preset.hex.isEmpty {
@@ -880,6 +922,7 @@ struct PhotoMattingSheet: View {
                             .frame(width: 26, height: 26)
                             .onChange(of: customColor) { _ in
                                 isCustomBg = true
+                                isPreviewResult = true
                             }
 
                         if isCustomBg || !selectedBgHex.isEmpty {
