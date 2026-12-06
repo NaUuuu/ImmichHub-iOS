@@ -88,20 +88,31 @@ private enum MattingToolMode: String, CaseIterable, Identifiable {
     }
 }
 
-private enum MattingBackdrop: String, CaseIterable, Identifiable {
-    case checker
-    case black
-    case white
+private struct MattingColorPreset: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let hex: String // "" means transparent checkerboard
+    let color: Color
 
-    var id: String { rawValue }
+    static let all: [MattingColorPreset] = [
+        .init(id: "transparent", title: "透明", hex: "", color: .clear),
+        .init(id: "white", title: "纯白", hex: "#ffffff", color: .white),
+        .init(id: "black", title: "纯黑", hex: "#000000", color: .black),
+        .init(id: "lgray", title: "浅灰", hex: "#e5e7eb", color: Color(red: 0.90, green: 0.91, blue: 0.92)),
+        .init(id: "dgray", title: "深灰", hex: "#262933", color: Color(red: 0.15, green: 0.16, blue: 0.20)),
+        .init(id: "idblue", title: "证件蓝", hex: "#438edb", color: Color(red: 0.26, green: 0.56, blue: 0.86)),
+        .init(id: "idred", title: "证件红", hex: "#d9363e", color: Color(red: 0.85, green: 0.21, blue: 0.24)),
+        .init(id: "cream", title: "暖米白", hex: "#f5efe6", color: Color(red: 0.96, green: 0.94, blue: 0.90)),
+        .init(id: "sage", title: "莫兰迪绿", hex: "#d7e5df", color: Color(red: 0.84, green: 0.90, blue: 0.87)),
+        .init(id: "sakura", title: "樱花粉", hex: "#fde2e8", color: Color(red: 0.99, green: 0.89, blue: 0.91))
+    ]
+}
 
-    var title: String {
-        switch self {
-        case .checker: return "透明格"
-        case .black: return "纯黑"
-        case .white: return "纯白"
-        }
-    }
+private func colorToHex(_ color: Color) -> String {
+    let ui = UIColor(color)
+    var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+    ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+    return String(format: "#%02x%02x%02x", Int(round(max(0, min(1, r)) * 255)), Int(round(max(0, min(1, g)) * 255)), Int(round(max(0, min(1, b)) * 255)))
 }
 
 // MARK: - Hardware-Accelerated CoreImage Mask Compositor
@@ -169,6 +180,7 @@ private struct CheckerboardView: View {
 struct PhotoMattingSheet: View {
     let asset: AssetItem
     let initialPreview: UIImage?
+    var onAssetReplaced: ((String, String) -> Void)? = nil
 
     @EnvironmentObject var settings: HubSettings
     @Environment(\.dismiss) private var dismiss
@@ -184,11 +196,15 @@ struct PhotoMattingSheet: View {
     @State private var toastText: String?
 
     @State private var toolMode: MattingToolMode = .smartAdd
-    @State private var backdrop: MattingBackdrop = .checker
+    @State private var selectedBgHex: String = "" // "" = transparent checkerboard
+    @State private var customColor: Color = Color(red: 0.26, green: 0.56, blue: 0.86)
+    @State private var isCustomBg = false
+    @State private var applyBgOnExport = true
     @State private var manualRadius: Double = 0.024
     @State private var showOriginal = false
     @State private var canUndo = false
     @State private var canRedo = false
+    @State private var showReplaceConfirm = false
 
     // Interactive drawing & zoom/pan state
     @State private var liveStrokePoints: [CGPoint] = [] // normalized [0...1]
@@ -203,6 +219,12 @@ struct PhotoMattingSheet: View {
         let stem = (asset.displayName as NSString).deletingPathExtension
         let safeStem = stem.isEmpty ? asset.id : stem
         return "\(safeStem)_cutout.png"
+    }
+
+    private var effectiveExportBgHex: String {
+        guard applyBgOnExport else { return "" }
+        if isCustomBg { return colorToHex(customColor) }
+        return selectedBgHex
     }
 
     var body: some View {
@@ -255,6 +277,14 @@ struct PhotoMattingSheet: View {
         }
         .sheet(item: $sharePayload) { payload in
             ActivityView(activityItems: [payload.fileURL])
+        }
+        .alert("替换 Immich 原图？", isPresented: $showReplaceConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认替换", role: .destructive) {
+                Task { await saveCutoutToImmich(replaceOriginal: true) }
+            }
+        } message: {
+            Text("将用当前去背结果替换 Immich 中的原图，旧原图会移入回收站。")
         }
     }
 
@@ -310,21 +340,27 @@ struct PhotoMattingSheet: View {
                 Button {
                     Task { await saveCutoutToPhotos() }
                 } label: {
-                    Label("保存透明 PNG 到相册", systemImage: "arrow.down.to.line")
+                    Label(effectiveExportBgHex.isEmpty ? "保存透明 PNG 到相册" : "保存含底色 PNG 到相册", systemImage: "arrow.down.to.line")
                 }
 
                 Button {
                     Task { await shareCutoutPNG() }
                 } label: {
-                    Label("分享透明 PNG 给其他 App", systemImage: "square.and.arrow.up")
+                    Label(effectiveExportBgHex.isEmpty ? "分享透明 PNG 给其他 App" : "分享含底色 PNG", systemImage: "square.and.arrow.up")
                 }
 
                 Divider()
 
                 Button {
-                    Task { await saveCutoutToImmich() }
+                    Task { await saveCutoutToImmich(replaceOriginal: false) }
                 } label: {
-                    Label("作为新 PNG 存入 Immich（保留原图）", systemImage: "icloud.and.arrow.up")
+                    Label("存为新图到 Immich（保留原图）", systemImage: "plus.square.on.square")
+                }
+
+                Button(role: .destructive) {
+                    showReplaceConfirm = true
+                } label: {
+                    Label("替换 Immich 原图", systemImage: "arrow.triangle.2.circlepath")
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -457,13 +493,12 @@ struct PhotoMattingSheet: View {
 
     @ViewBuilder
     private var backdropView: some View {
-        switch backdrop {
-        case .checker:
+        if isCustomBg {
+            customColor
+        } else if let preset = MattingColorPreset.all.first(where: { $0.hex == selectedBgHex }), !preset.hex.isEmpty {
+            preset.color
+        } else {
             CheckerboardView()
-        case .black:
-            Color.black
-        case .white:
-            Color.white
         }
     }
 
@@ -520,31 +555,62 @@ struct PhotoMattingSheet: View {
                     .minimumScaleFactor(0.8)
             }
 
-            // Row 1: Backdrop chips + Undo / Redo / Reset / 1:1
+            // Row 1: Rich Background Color Swatches + Custom ColorPicker + History controls
             HStack(spacing: 6) {
-                HStack(spacing: 2) {
-                    ForEach(MattingBackdrop.allCases) { bg in
-                        Button {
-                            Haptics.light()
-                            backdrop = bg
-                        } label: {
-                            Text(bg.title)
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundColor(backdrop == bg ? .white : .white.opacity(0.62))
-                                .padding(.horizontal, 9)
-                                .frame(height: 30)
-                                .background(
-                                    Capsule().fill(backdrop == bg ? Color.white.opacity(0.22) : Color.clear)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(MattingColorPreset.all) { preset in
+                            let isSelected = !isCustomBg && selectedBgHex == preset.hex
+                            Button {
+                                Haptics.light()
+                                isCustomBg = false
+                                selectedBgHex = preset.hex
+                            } label: {
+                                ZStack {
+                                    if preset.hex.isEmpty {
+                                        CheckerboardView()
+                                    } else {
+                                        preset.color
+                                    }
+                                }
+                                .frame(width: 24, height: 24)
+                                .clipShape(Circle())
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(isSelected ? Color.blue : Color.white.opacity(0.35), lineWidth: isSelected ? 2.5 : 1)
                                 )
-                                .contentShape(Capsule())
+                                .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(3)
-                .liquidGlassCapsule()
 
-                Spacer(minLength: 4)
+                        ColorPicker("", selection: $customColor, supportsOpacity: false)
+                            .labelsHidden()
+                            .frame(width: 26, height: 26)
+                            .onChange(of: customColor) { _ in
+                                isCustomBg = true
+                            }
+
+                        if isCustomBg || !selectedBgHex.isEmpty {
+                            Button {
+                                Haptics.light()
+                                applyBgOnExport.toggle()
+                            } label: {
+                                Text(applyBgOnExport ? "含底色" : "仅预览")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundColor(applyBgOnExport ? Color(red: 0.36, green: 0.76, blue: 1.0) : .white.opacity(0.7))
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 24)
+                                    .background(Capsule().fill(Color.white.opacity(0.14)))
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+                .frame(height: 36)
+                .liquidGlassCapsule()
 
                 if zoomScale > 1.02 || panOffset != .zero {
                     Button {
@@ -741,18 +807,20 @@ struct PhotoMattingSheet: View {
     private func saveCutoutToPhotos() async {
         guard let sid = sessionId, !isBusy else { return }
         isBusy = true
-        statusText = "生成无损透明 PNG…"
+        let bg = effectiveExportBgHex
+        statusText = bg.isEmpty ? "生成无损透明 PNG…" : "生成含底色 PNG…"
         do {
             let pngData = try await HubAPI.shared.mattingExportPNG(
                 settings: settings,
                 sessionId: sid,
                 assetId: asset.id,
-                name: asset.displayName
+                name: asset.displayName,
+                bgColor: bg
             )
             try await OriginalFileHelper.saveToPhotos(data: pngData, filename: exportFilename, mime: "image/png")
             Haptics.success()
-            statusText = "已保存到相册 (透明 PNG)"
-            showToast("无损透明 PNG 已保存到 iPhone 相册")
+            statusText = "已保存到相册 (PNG)"
+            showToast(bg.isEmpty ? "无损透明 PNG 已保存到 iPhone 相册" : "含背景色 PNG 已保存到 iPhone 相册")
         } catch {
             statusText = "保存失败"
             showToast("保存失败: \(error.localizedDescription)")
@@ -763,17 +831,19 @@ struct PhotoMattingSheet: View {
     private func shareCutoutPNG() async {
         guard let sid = sessionId, !isBusy else { return }
         isBusy = true
-        statusText = "生成无损透明 PNG…"
+        let bg = effectiveExportBgHex
+        statusText = "生成无损 PNG…"
         do {
             let pngData = try await HubAPI.shared.mattingExportPNG(
                 settings: settings,
                 sessionId: sid,
                 assetId: asset.id,
-                name: asset.displayName
+                name: asset.displayName,
+                bgColor: bg
             )
             let url = try OriginalFileHelper.writeTempFile(data: pngData, suggestedName: exportFilename, mime: "image/png")
             sharePayload = SharePayload(fileURL: url)
-            statusText = "已准备透明 PNG 分享"
+            statusText = "已准备 PNG 分享"
         } catch {
             statusText = "分享失败"
             showToast("导出失败: \(error.localizedDescription)")
@@ -781,23 +851,31 @@ struct PhotoMattingSheet: View {
         isBusy = false
     }
 
-    private func saveCutoutToImmich() async {
+    private func saveCutoutToImmich(replaceOriginal: Bool) async {
         guard let sid = sessionId, !isBusy else { return }
         isBusy = true
-        statusText = "正在存入 Immich…"
+        let bg = effectiveExportBgHex
+        statusText = replaceOriginal ? "正在替换 Immich 原图…" : "正在存为新图到 Immich…"
         do {
             let res = try await HubAPI.shared.mattingSaveToImmich(
                 settings: settings,
                 sessionId: sid,
                 assetId: asset.id,
-                name: asset.displayName
+                name: asset.displayName,
+                replaceOriginal: replaceOriginal,
+                bgColor: bg
             )
             Haptics.success()
-            statusText = "已存入 Immich (保留原图)"
-            showToast("透明 PNG 已存入 Immich：\(res.filename ?? exportFilename)")
+            if replaceOriginal, let nid = res.new_id {
+                onAssetReplaced?(asset.id, nid)
+                dismiss()
+            } else {
+                statusText = "已存为新图 (保留原图)"
+                showToast("去背 PNG 已存为新图：\(res.filename ?? exportFilename)")
+            }
         } catch {
-            statusText = "存入失败"
-            showToast("存入失败: \(error.localizedDescription)")
+            statusText = "保存失败"
+            showToast("保存失败: \(error.localizedDescription)")
         }
         isBusy = false
     }

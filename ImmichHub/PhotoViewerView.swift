@@ -158,14 +158,26 @@ struct PhotoViewerView: View {
         }
         .fullScreenCover(isPresented: $showEditor) {
             if let img = editorSourceImage, let asset = currentAsset {
-                PhotoEditorSheet(sourceImage: img, assetName: asset.displayName) { editedData in
-                    await saveEditedImage(asset: asset, data: editedData)
+                PhotoEditorSheet(sourceImage: img, assetName: asset.displayName) { editedData, saveAsNew in
+                    await saveEditedImage(asset: asset, data: editedData, saveAsNew: saveAsNew)
                 }
             }
         }
         .fullScreenCover(isPresented: $showMatting) {
             if let asset = currentAsset {
-                PhotoMattingSheet(asset: asset, initialPreview: loadedImage)
+                PhotoMattingSheet(asset: asset, initialPreview: loadedImage) { oldId, newId in
+                    onAssetReplaced(oldId, newId)
+                    Task {
+                        let kind = isExternalDataSaver ? "preview" : "original"
+                        if let fresh = try? await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind) {
+                            await MainActor.run {
+                                loadedImage = fresh
+                                isShowingOriginal = !isExternalDataSaver
+                                showToast("去背 PNG 已替换 Immich 原图")
+                            }
+                        }
+                    }
+                }
             }
         }
         .alert("永久删除此图片？", isPresented: $showPermDeleteAlert) {
@@ -673,18 +685,25 @@ struct PhotoViewerView: View {
         }
     }
 
-    private func saveEditedImage(asset: AssetItem, data: Data) async {
-        showToast("正在替换 Immich 原图…")
+    private func saveEditedImage(asset: AssetItem, data: Data, saveAsNew: Bool) async {
+        showToast(saveAsNew ? "正在存为新图到 Immich…" : "正在替换 Immich 原图…")
         do {
-            let newId = try await HubAPI.shared.saveEditedOriginal(settings: settings, assetId: asset.id, imageData: data)
-            onAssetReplaced(asset.id, newId)
-            let kind = isExternalDataSaver ? "preview" : "original"
-            let fresh = try await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind)
-            await MainActor.run {
-                loadedImage = fresh
-                isShowingOriginal = !isExternalDataSaver
-                Haptics.success()
-                showToast("已替换 Immich 原图")
+            let newId = try await HubAPI.shared.saveEditedOriginal(settings: settings, assetId: asset.id, imageData: data, saveAsNew: saveAsNew)
+            if saveAsNew {
+                await MainActor.run {
+                    Haptics.success()
+                    showToast("裁剪结果已存为新图（原图保留）")
+                }
+            } else {
+                onAssetReplaced(asset.id, newId)
+                let kind = isExternalDataSaver ? "preview" : "original"
+                let fresh = try await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind)
+                await MainActor.run {
+                    loadedImage = fresh
+                    isShowingOriginal = !isExternalDataSaver
+                    Haptics.success()
+                    showToast("已替换 Immich 原图")
+                }
             }
         } catch {
             await MainActor.run {

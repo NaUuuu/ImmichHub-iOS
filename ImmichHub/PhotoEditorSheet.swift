@@ -42,7 +42,7 @@ private enum CropHandle {
 struct PhotoEditorSheet: View {
     let sourceImage: UIImage
     let assetName: String
-    let onSave: (Data) async -> Void
+    let onSave: (Data, Bool) async -> Void
 
     @Environment(\.dismiss) var dismiss
 
@@ -63,6 +63,21 @@ struct PhotoEditorSheet: View {
     private var pixelSize: CGSize {
         let img = transformedImage
         return CGSize(width: img.size.width * img.scale, height: img.size.height * img.scale)
+    }
+
+    private func triggerSave(saveAsNew: Bool) {
+        Haptics.medium()
+        saving = true
+        Task {
+            let finalImg = renderTransformed(includeCrop: true)
+            if let data = finalImg.jpegData(compressionQuality: 0.95) {
+                await onSave(data, saveAsNew)
+            }
+            await MainActor.run {
+                saving = false
+                dismiss()
+            }
+        }
     }
 
     var body: some View {
@@ -93,18 +108,17 @@ struct PhotoEditorSheet: View {
 
                     Spacer()
 
-                    Button {
-                        Haptics.medium()
-                        saving = true
-                        Task {
-                            let finalImg = renderTransformed(includeCrop: true)
-                            if let data = finalImg.jpegData(compressionQuality: 0.95) {
-                                await onSave(data)
-                            }
-                            await MainActor.run {
-                                saving = false
-                                dismiss()
-                            }
+                    Menu {
+                        Button {
+                            triggerSave(saveAsNew: false)
+                        } label: {
+                            Label("替换原图", systemImage: "arrow.triangle.2.circlepath")
+                        }
+
+                        Button {
+                            triggerSave(saveAsNew: true)
+                        } label: {
+                            Label("存为新图（保留原图）", systemImage: "plus.square.on.square")
                         }
                     } label: {
                         HStack(spacing: 5) {
@@ -113,13 +127,17 @@ struct PhotoEditorSheet: View {
                             }
                             Text(saving ? "保存中" : "保存")
                                 .font(.system(size: 14, weight: .semibold))
+                            if !saving {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
                         }
                         .foregroundColor(.white)
                         .padding(.horizontal, 16)
                         .frame(height: 40)
+                        .contentShape(Capsule())
                         .liquidGlassCapsule(tint: Color(red: 0.19, green: 0.82, blue: 0.35).opacity(0.42))
                     }
-                    .buttonStyle(LiquidPressButtonStyle())
                     .disabled(saving)
                 }
                 .padding(.horizontal, 14)

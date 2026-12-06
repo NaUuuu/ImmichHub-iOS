@@ -174,9 +174,10 @@ final class HubAPI {
     }
 
     // MARK: - Save Edited / Cropped Original
-    func saveEditedOriginal(settings: HubSettings, assetId: String, imageData: Data, isPNG: Bool = false) async throws -> String {
+    func saveEditedOriginal(settings: HubSettings, assetId: String, imageData: Data, isPNG: Bool = false, saveAsNew: Bool = false) async throws -> String {
         if settings.mode == .hubServer {
-            var req = try makeRequest(settings: settings, path: "/api/edit/\(assetId)", method: "POST")
+            let modeQ = saveAsNew ? "?mode=new" : "?mode=replace"
+            var req = try makeRequest(settings: settings, path: "/api/edit/\(assetId)\(modeQ)", method: "POST")
             req.setValue(isPNG ? "image/png" : "image/jpeg", forHTTPHeaderField: "Content-Type")
             req.httpBody = imageData
             let (data, resp) = try await session.data(for: req)
@@ -186,11 +187,11 @@ final class HubAPI {
             bumpCacheBuster(for: newId)
             return newId
         } else {
-            return try await replaceAssetDirect(settings: settings, oldId: assetId, imageData: imageData, isPNG: isPNG)
+            return try await replaceAssetDirect(settings: settings, oldId: assetId, imageData: imageData, isPNG: isPNG, deleteOld: !saveAsNew)
         }
     }
 
-    private func replaceAssetDirect(settings: HubSettings, oldId: String, imageData: Data, isPNG: Bool) async throws -> String {
+    private func replaceAssetDirect(settings: HubSettings, oldId: String, imageData: Data, isPNG: Bool, deleteOld: Bool = true) async throws -> String {
         // Fetch metadata first
         var origName = "\(oldId).jpg"
         var createdAt = ISO8601DateFormatter().string(from: Date())
@@ -250,11 +251,13 @@ final class HubAPI {
             ])
             _ = try? await session.data(for: copyReq)
 
-            let delReq = try makeRequest(settings: settings, path: "/api/assets", method: "DELETE", jsonBody: [
-                "ids": [oldId],
-                "force": false
-            ])
-            _ = try? await session.data(for: delReq)
+            if deleteOld {
+                let delReq = try makeRequest(settings: settings, path: "/api/assets", method: "DELETE", jsonBody: [
+                    "ids": [oldId],
+                    "force": false
+                ])
+                _ = try? await session.data(for: delReq)
+            }
         }
         bumpCacheBuster(for: newId)
         return newId
@@ -401,12 +404,13 @@ final class HubAPI {
         _ = try? await session.data(for: req)
     }
 
-    func mattingExportPNG(settings: HubSettings, sessionId: String, assetId: String, name: String) async throws -> Data {
+    func mattingExportPNG(settings: HubSettings, sessionId: String, assetId: String, name: String, bgColor: String = "") async throws -> Data {
         var req = try makeRequest(settings: settings, path: "/api/matting/export", method: "POST", jsonBody: [
             "session_id": sessionId,
             "asset_id": assetId,
             "action": "download",
-            "name": name
+            "name": name,
+            "bg_color": bgColor
         ])
         req.timeoutInterval = 90
         let (data, resp) = try await session.data(for: req)
@@ -414,17 +418,22 @@ final class HubAPI {
         return data
     }
 
-    func mattingSaveToImmich(settings: HubSettings, sessionId: String, assetId: String, name: String) async throws -> MattingSaveResponse {
+    func mattingSaveToImmich(settings: HubSettings, sessionId: String, assetId: String, name: String, replaceOriginal: Bool = false, bgColor: String = "") async throws -> MattingSaveResponse {
         var req = try makeRequest(settings: settings, path: "/api/matting/export", method: "POST", jsonBody: [
             "session_id": sessionId,
             "asset_id": assetId,
-            "action": "save_immich",
-            "name": name
+            "action": replaceOriginal ? "replace_immich" : "save_immich",
+            "name": name,
+            "bg_color": bgColor
         ])
         req.timeoutInterval = 90
         let (data, resp) = try await session.data(for: req)
         try validateHTTP(resp, data)
-        return try JSONDecoder().decode(MattingSaveResponse.self, from: data)
+        let parsed = try JSONDecoder().decode(MattingSaveResponse.self, from: data)
+        if let nid = parsed.new_id {
+            bumpCacheBuster(for: nid)
+        }
+        return parsed
     }
 
     // MARK: - Helpers
