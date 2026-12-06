@@ -559,7 +559,7 @@ private struct CheckerboardView: View {
 struct PhotoMattingSheet: View {
     let asset: AssetItem
     let initialPreview: UIImage?
-    var onAssetReplaced: ((String, String) -> Void)? = nil
+    var onSavedToImmich: ((_ oldId: String, _ newId: String, _ filename: String?, _ replaced: Bool) -> Void)? = nil
 
     @EnvironmentObject var settings: HubSettings
     @Environment(\.dismiss) private var dismiss
@@ -1163,12 +1163,12 @@ struct PhotoMattingSheet: View {
                 bgColor: bg
             )
             Haptics.success()
-            if replaceOriginal, let nid = res.new_id {
-                onAssetReplaced?(asset.id, nid)
+            if let nid = res.new_id, !nid.isEmpty {
+                onSavedToImmich?(asset.id, nid, res.filename, replaceOriginal)
                 dismiss()
             } else {
-                statusText = "已存为新图 (保留原图)"
-                showToast("去背 PNG 已存为新图：\(res.filename ?? exportFilename)")
+                statusText = replaceOriginal ? "已替换原图" : "已存为新图"
+                dismiss()
             }
         } catch {
             statusText = "保存失败"
