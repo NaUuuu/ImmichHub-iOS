@@ -42,7 +42,7 @@ private enum CropHandle {
 struct PhotoEditorSheet: View {
     let sourceImage: UIImage
     let assetName: String
-    let onSave: (Data, Bool) async -> Void
+    let onSave: (Data, Bool, Bool) async -> Void
 
     @Environment(\.dismiss) var dismiss
 
@@ -55,6 +55,7 @@ struct PhotoEditorSheet: View {
     @State private var dragStartRect: CGRect?
     @State private var activeHandle: CropHandle?
     @State private var saving = false
+    @State private var sourceHasAlpha = false
 
     private var transformedImage: UIImage {
         renderTransformed(includeCrop: false)
@@ -70,8 +71,10 @@ struct PhotoEditorSheet: View {
         saving = true
         Task {
             let finalImg = renderTransformed(includeCrop: true)
-            if let data = finalImg.jpegData(compressionQuality: 0.95) {
-                await onSave(data, saveAsNew)
+            let keepPNG = finalImg.hasAlphaTransparency()
+            let data = keepPNG ? finalImg.pngData() : finalImg.jpegData(compressionQuality: 0.95)
+            if let data = data {
+                await onSave(data, saveAsNew, keepPNG)
             }
             await MainActor.run {
                 saving = false
@@ -156,12 +159,17 @@ struct PhotoEditorSheet: View {
                     let dispSize = CGSize(width: dispW, height: dispH)
 
                     ZStack {
-                        Image(uiImage: img)
-                            .resizable()
-                            .frame(width: dispW, height: dispH)
-                            .overlay {
-                                cropOverlay(dispSize: dispSize, realSize: pixelSize)
+                        ZStack {
+                            if sourceHasAlpha {
+                                CropCheckerboardView()
                             }
+                            Image(uiImage: img)
+                                .resizable()
+                        }
+                        .frame(width: dispW, height: dispH)
+                        .overlay {
+                            cropOverlay(dispSize: dispSize, realSize: pixelSize)
+                        }
                             .coordinateSpace(name: "cropStage")
                             .contentShape(Rectangle())
                             .gesture(
@@ -252,6 +260,9 @@ struct PhotoEditorSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            sourceHasAlpha = sourceImage.hasAlphaTransparency()
+        }
     }
 
     private func editorActionButton(icon: String, label: String, action: @escaping () -> Void) -> some View {
@@ -547,6 +558,7 @@ struct PhotoEditorSheet: View {
         if flipH || flipV {
             let format = UIGraphicsImageRendererFormat.default()
             format.scale = 1
+            format.opaque = false
             let r = UIGraphicsImageRenderer(size: img.size, format: format)
             img = r.image { ctx in
                 let cg = ctx.cgContext
@@ -569,6 +581,26 @@ struct PhotoEditorSheet: View {
             }
         }
         return img
+    }
+}
+
+private struct CropCheckerboardView: View {
+    let squareSize: CGFloat = 10
+    var body: some View {
+        Canvas { ctx, size in
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(white: 0.16)))
+            let cols = Int(ceil(size.width / squareSize))
+            let rows = Int(ceil(size.height / squareSize))
+            let light = Color(white: 0.25)
+            for r in 0..<rows {
+                for c in 0..<cols where (r + c).isMultiple(of: 2) {
+                    ctx.fill(
+                        Path(CGRect(x: CGFloat(c) * squareSize, y: CGFloat(r) * squareSize, width: squareSize, height: squareSize)),
+                        with: .color(light)
+                    )
+                }
+            }
+        }
     }
 }
 

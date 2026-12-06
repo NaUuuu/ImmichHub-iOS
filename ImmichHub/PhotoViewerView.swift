@@ -158,8 +158,8 @@ struct PhotoViewerView: View {
         }
         .fullScreenCover(isPresented: $showEditor) {
             if let img = editorSourceImage, let asset = currentAsset {
-                PhotoEditorSheet(sourceImage: img, assetName: asset.displayName) { editedData, saveAsNew in
-                    await saveEditedImage(asset: asset, data: editedData, saveAsNew: saveAsNew)
+                PhotoEditorSheet(sourceImage: img, assetName: asset.displayName) { editedData, saveAsNew, isPNG in
+                    await saveEditedImage(asset: asset, data: editedData, saveAsNew: saveAsNew, isPNG: isPNG)
                 }
             }
         }
@@ -694,16 +694,17 @@ struct PhotoViewerView: View {
         }
     }
 
-    private func saveEditedImage(asset: AssetItem, data: Data, saveAsNew: Bool) async {
+    private func saveEditedImage(asset: AssetItem, data: Data, saveAsNew: Bool, isPNG: Bool) async {
         showToast(saveAsNew ? "正在存为新图到 Immich…" : "正在替换 Immich 原图…")
         do {
-            let newId = try await HubAPI.shared.saveEditedOriginal(settings: settings, assetId: asset.id, imageData: data, saveAsNew: saveAsNew)
+            let newId = try await HubAPI.shared.saveEditedOriginal(settings: settings, assetId: asset.id, imageData: data, isPNG: isPNG, saveAsNew: saveAsNew)
             let kind = isExternalDataSaver ? "preview" : "original"
             let fresh = try? await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind)
             await MainActor.run {
                 if saveAsNew {
                     let stem = (asset.displayName as NSString).deletingPathExtension
-                    let fname = "\(stem.isEmpty ? newId : stem)_edited.jpg"
+                    let ext = isPNG ? "png" : "jpg"
+                    let fname = "\(stem.isEmpty ? newId : stem)_edited.\(ext)"
                     let newItem = AssetItem(id: newId, name: fname, type: asset.type ?? "IMAGE", trashedAt: nil, createdAt: nil)
                     let insertIdx = min(currentIndex + 1, items.count)
                     items.insert(newItem, at: insertIdx)
@@ -716,7 +717,7 @@ struct PhotoViewerView: View {
                     isShowingOriginal = !isExternalDataSaver
                 }
                 Haptics.success()
-                showToast(saveAsNew ? "已存为新图，已进入新图浏览" : "已替换 Immich 原图")
+                showToast(saveAsNew ? (isPNG ? "已存为透明 PNG 新图，已进入浏览" : "已存为新图，已进入新图浏览") : (isPNG ? "已替换原图（保留透明 PNG）" : "已替换 Immich 原图"))
             }
         } catch {
             await MainActor.run {

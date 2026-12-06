@@ -479,6 +479,7 @@ extension UIImage {
 
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
+        format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
         return renderer.image { ctx in
             let cg = ctx.cgContext
@@ -492,9 +493,47 @@ extension UIImage {
         if imageOrientation == .up { return self }
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
+        format.opaque = false
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         return renderer.image { _ in
             draw(in: CGRect(origin: .zero, size: size))
         }
+    }
+
+    /// Accurately detects whether the image contains any transparent or semi-transparent pixels (< 255 alpha).
+    func hasAlphaTransparency() -> Bool {
+        guard let cg = cgImage else { return false }
+        let info = cg.alphaInfo
+        if info == .none || info == .noneSkipFirst || info == .noneSkipLast {
+            return false
+        }
+        let maxSide = 256
+        let w = min(maxSide, max(1, cg.width))
+        let h = min(maxSide, max(1, cg.height))
+        var pixels = [UInt8](repeating: 255, count: w * h * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return true
+        }
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var idx = 3
+        let count = pixels.count
+        while idx < count {
+            if pixels[idx] < 255 {
+                return true
+            }
+            idx += 4
+        }
+        return false
     }
 }
