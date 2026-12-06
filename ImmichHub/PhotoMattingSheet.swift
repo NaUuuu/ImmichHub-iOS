@@ -148,6 +148,385 @@ private enum MattingCompositor {
     }
 }
 
+// MARK: - Native UIKit 2-Finger Pinch+Pan Lock Canvas + 1-Finger Brush Overlay
+
+private enum CheckerPatternCache {
+    static let patternColor: UIColor = {
+        let sz: CGFloat = 20
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: sz, height: sz))
+        let img = renderer.image { ctx in
+            UIColor(white: 0.16, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: sz, height: sz))
+            UIColor(white: 0.24, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: sz / 2, height: sz / 2))
+            ctx.fill(CGRect(x: sz / 2, y: sz / 2, width: sz / 2, height: sz / 2))
+        }
+        return UIColor(patternImage: img)
+    }()
+}
+
+private final class MattingStrokeOverlayView: UIView {
+    var isDrawingEnabled: Bool = true
+    var strokeColor: UIColor = UIColor(red: 0.19, green: 0.82, blue: 0.35, alpha: 0.62)
+    var isManualBrush: Bool = false
+    var manualRadiusNorm: CGFloat = 0.024
+    weak var scrollView: UIScrollView?
+    var onStrokeComplete: (([CGPoint]) -> Void)?
+
+    private let shapeLayer = CAShapeLayer()
+    private var livePoints: [CGPoint] = []
+    private var isTrackingStroke = false
+    private var strokeCancelled = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = true
+        shapeLayer.fillColor = UIColor.clear.cgColor
+        shapeLayer.lineCap = .round
+        shapeLayer.lineJoin = .round
+        layer.addSublayer(shapeLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func clearPreview() {
+        livePoints.removeAll()
+        shapeLayer.path = nil
+    }
+
+    private func cancelStroke() {
+        isTrackingStroke = false
+        strokeCancelled = true
+        clearPreview()
+    }
+
+    private func currentLineWidth() -> CGFloat {
+        let baseMax = max(bounds.width, bounds.height)
+        if isManualBrush {
+            return max(3, manualRadiusNorm * baseMax * 2)
+        }
+        let z = max(1.0, scrollView?.zoomScale ?? 1.0)
+        return max(4, 15.0 / z)
+    }
+
+    private func redrawPreview() {
+        guard !livePoints.isEmpty, bounds.width > 0, bounds.height > 0 else {
+            shapeLayer.path = nil
+            return
+        }
+        let lw = currentLineWidth()
+        shapeLayer.strokeColor = strokeColor.cgColor
+        shapeLayer.lineWidth = lw
+
+        let path = UIBezierPath()
+        let first = CGPoint(x: livePoints[0].x * bounds.width, y: livePoints[0].y * bounds.height)
+        if livePoints.count == 1 {
+            // Draw crisp dot using tiny line segment with round cap
+            path.move(to: first)
+            path.addLine(to: CGPoint(x: first.x + 0.1, y: first.y + 0.1))
+        } else {
+            path.move(to: first)
+            for pt in livePoints.dropFirst() {
+                path.addLine(to: CGPoint(x: pt.x * bounds.width, y: pt.y * bounds.height))
+            }
+        }
+        shapeLayer.path = path.cgPath
+    }
+
+    private func normalizedPoint(from touch: UITouch) -> CGPoint {
+        let loc = touch.location(in: self)
+        let nx = min(1, max(0, loc.x / max(1, bounds.width)))
+        let ny = min(1, max(0, loc.y / max(1, bounds.height)))
+        return CGPoint(x: nx, y: ny)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let totalTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
+        if totalTouches >= 2 {
+            // Second finger landed -> immediately abort brush stroke so 2-finger pinch/pan takes over cleanly
+            cancelStroke()
+            return
+        }
+        if let sv = scrollView, sv.isZooming || sv.isDragging || sv.isDecelerating {
+            cancelStroke()
+            return
+        }
+        guard isDrawingEnabled, let touch = touches.first else { return }
+        isTrackingStroke = true
+        strokeCancelled = false
+        livePoints = [normalizedPoint(from: touch)]
+        redrawPreview()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let totalTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
+        if totalTouches >= 2 {
+            cancelStroke()
+            return
+        }
+        guard isTrackingStroke, !strokeCancelled, let touch = touches.first else { return }
+        let pt = normalizedPoint(from: touch)
+        if let last = livePoints.last {
+            let dx = pt.x - last.x
+            let dy = pt.y - last.y
+            if dx * dx + dy * dy > 0.000015 {
+                livePoints.append(pt)
+                redrawPreview()
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard isTrackingStroke, !strokeCancelled else {
+            cancelStroke()
+            return
+        }
+        let remaining = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? 0
+        if remaining > 0 {
+            cancelStroke()
+            return
+        }
+        let finished = livePoints
+        isTrackingStroke = false
+        if !finished.isEmpty {
+            onStrokeComplete?(finished)
+        } else {
+            clearPreview()
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        cancelStroke()
+    }
+}
+
+private final class MattingScrollView: UIScrollView {
+    var onLayoutBounds: ((CGSize) -> Void)?
+    private var prevSize: CGSize = .zero
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != prevSize && bounds.width > 10 && bounds.height > 10 {
+            prevSize = bounds.size
+            onLayoutBounds?(bounds.size)
+        }
+    }
+}
+
+private struct MattingInteractiveCanvas: UIViewRepresentable {
+    let displayImage: UIImage
+    let backdropUIColor: UIColor? // nil = transparent checkerboard
+    let isPanOnlyMode: Bool
+    let isDrawingEnabled: Bool
+    let strokeUIColor: UIColor
+    let isManualBrush: Bool
+    let manualRadius: Double
+    let resetZoomToken: Int
+    let clearStrokeToken: Int
+    let onStrokeComplete: ([CGPoint]) -> Void
+    let onTransformedChanged: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let sv = MattingScrollView()
+        sv.delegate = context.coordinator
+        sv.backgroundColor = .clear
+        sv.showsHorizontalScrollIndicator = false
+        sv.showsVerticalScrollIndicator = false
+        sv.minimumZoomScale = 1.0
+        sv.maximumZoomScale = 8.0
+        sv.bouncesZoom = true
+        sv.bounces = true
+        sv.delaysContentTouches = false
+        sv.canCancelContentTouches = true
+        sv.decelerationRate = .fast
+        sv.panGestureRecognizer.minimumNumberOfTouches = isPanOnlyMode ? 1 : 2
+        sv.panGestureRecognizer.cancelsTouchesInView = true
+        sv.pinchGestureRecognizer?.cancelsTouchesInView = true
+
+        let coord = context.coordinator
+        sv.onLayoutBounds = { [weak sv, weak coord] _ in
+            guard let sv = sv, let coord = coord else { return }
+            let sz = coord.parent.displayImage.size
+            if coord.lastBoundsSize != sv.bounds.size {
+                coord.lastBoundsSize = sv.bounds.size
+                coord.lastImageSize = sz
+                coord.layoutFitFrame(in: sv, imageSize: sz)
+            }
+        }
+
+        let container = UIView()
+        container.clipsToBounds = true
+        container.layer.cornerRadius = 10
+        container.layer.borderWidth = 0.75
+        container.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+
+        let bgView = UIView()
+        bgView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(bgView)
+
+        let imgView = UIImageView()
+        imgView.contentMode = .scaleToFill
+        imgView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(imgView)
+
+        let strokeView = MattingStrokeOverlayView()
+        strokeView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        strokeView.scrollView = sv
+        container.addSubview(strokeView)
+
+        sv.addSubview(container)
+
+        context.coordinator.scrollView = sv
+        context.coordinator.containerView = container
+        context.coordinator.bgView = bgView
+        context.coordinator.imageView = imgView
+        context.coordinator.strokeView = strokeView
+        return sv
+    }
+
+    func updateUIView(_ sv: UIScrollView, context: Context) {
+        let coord = context.coordinator
+        coord.parent = self
+
+        sv.panGestureRecognizer.minimumNumberOfTouches = isPanOnlyMode ? 1 : 2
+        coord.bgView?.backgroundColor = backdropUIColor ?? CheckerPatternCache.patternColor
+        coord.imageView?.image = displayImage
+
+        if let st = coord.strokeView {
+            st.isDrawingEnabled = isDrawingEnabled && !isPanOnlyMode
+            st.strokeColor = strokeUIColor
+            st.isManualBrush = isManualBrush
+            st.manualRadiusNorm = CGFloat(manualRadius)
+            st.onStrokeComplete = { pts in
+                onStrokeComplete(pts)
+            }
+            if coord.lastClearToken != clearStrokeToken {
+                coord.lastClearToken = clearStrokeToken
+                st.clearPreview()
+            }
+        }
+
+        // Layout fit size if bounds or image aspect changed
+        let imgSz = displayImage.size
+        if sv.bounds.width > 10 && sv.bounds.height > 10 {
+            let needsLayout = coord.lastBoundsSize != sv.bounds.size || coord.lastImageSize != imgSz
+            if needsLayout {
+                coord.lastBoundsSize = sv.bounds.size
+                coord.lastImageSize = imgSz
+                coord.layoutFitFrame(in: sv, imageSize: imgSz)
+            }
+        }
+
+        if coord.lastResetToken != resetZoomToken {
+            coord.lastResetToken = resetZoomToken
+            sv.setZoomScale(1.0, animated: true)
+            coord.updateInsets(for: sv, animated: true)
+            DispatchQueue.main.async {
+                onTransformedChanged(false)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        var parent: MattingInteractiveCanvas
+        weak var scrollView: UIScrollView?
+        var containerView: UIView?
+        var bgView: UIView?
+        var imageView: UIImageView?
+        var strokeView: MattingStrokeOverlayView?
+
+        var lastBoundsSize: CGSize = .zero
+        var lastImageSize: CGSize = .zero
+        var lastResetToken: Int = 0
+        var lastClearToken: Int = 0
+        private var lastReportedTransformed: Bool = false
+
+        init(_ parent: MattingInteractiveCanvas) {
+            self.parent = parent
+        }
+
+        func layoutFitFrame(in sv: UIScrollView, imageSize: CGSize) {
+            guard let container = containerView else { return }
+            let padW: CGFloat = 20
+            let padH: CGFloat = 16
+            let availW = max(80, sv.bounds.width - padW)
+            let availH = max(80, sv.bounds.height - padH)
+            let iw = max(1, imageSize.width)
+            let ih = max(1, imageSize.height)
+            let scale = min(availW / iw, availH / ih)
+            let fitSize = CGSize(width: floor(iw * scale), height: floor(ih * scale))
+
+            let currentZoom = sv.zoomScale
+            if abs(currentZoom - 1.0) > 0.01 {
+                sv.setZoomScale(1.0, animated: false)
+            }
+            container.transform = .identity
+            container.frame = CGRect(origin: .zero, size: fitSize)
+            bgView?.frame = container.bounds
+            imageView?.frame = container.bounds
+            strokeView?.frame = container.bounds
+            sv.contentSize = fitSize
+            updateInsets(for: sv, animated: false)
+            sv.contentOffset = CGPoint(x: -sv.contentInset.left, y: -sv.contentInset.top)
+        }
+
+        func updateInsets(for sv: UIScrollView, animated: Bool) {
+            guard let container = containerView else { return }
+            let bw = sv.bounds.width
+            let bh = sv.bounds.height
+            let cw = container.frame.width
+            let ch = container.frame.height
+
+            let insetX: CGFloat
+            let insetY: CGFloat
+            if sv.zoomScale > 1.02 {
+                // Generous pan margin when zoomed so user can drag even image corners/edges to center and lock them there!
+                insetX = max((bw - cw) * 0.5, bw * 0.35)
+                insetY = max((bh - ch) * 0.5, bh * 0.35)
+            } else {
+                insetX = max(0, (bw - cw) * 0.5)
+                insetY = max(0, (bh - ch) * 0.5)
+            }
+            let newInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
+            if animated {
+                UIView.animate(withDuration: 0.22) {
+                    sv.contentInset = newInset
+                }
+            } else {
+                sv.contentInset = newInset
+            }
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            containerView
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            updateInsets(for: scrollView, animated: false)
+            reportTransformState(scrollView)
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            reportTransformState(scrollView)
+        }
+
+        private func reportTransformState(_ sv: UIScrollView) {
+            let zoomed = sv.zoomScale > 1.02
+            if zoomed != lastReportedTransformed {
+                lastReportedTransformed = zoomed
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onTransformedChanged(zoomed)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Checkerboard Pattern View
 
 private struct CheckerboardView: View {
@@ -206,12 +585,10 @@ struct PhotoMattingSheet: View {
     @State private var canRedo = false
     @State private var showReplaceConfirm = false
 
-    // Interactive drawing & zoom/pan state
-    @State private var liveStrokePoints: [CGPoint] = [] // normalized [0...1]
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var lastZoomScale: CGFloat = 1.0
-    @State private var panOffset: CGSize = .zero
-    @State private var lastPanOffset: CGSize = .zero
+    // Interactive zoom/pan & stroke tokens
+    @State private var isCanvasZoomed = false
+    @State private var resetZoomToken = 0
+    @State private var clearStrokeToken = 0
 
     @State private var sharePayload: SharePayload?
 
@@ -385,75 +762,29 @@ struct PhotoMattingSheet: View {
         }
     }
 
-    // MARK: - Interactive Canvas Stage
+    // MARK: - Interactive Canvas Stage (Native 2-Finger Pinch+Pan Lock & 1-Finger Smart Brush)
     @ViewBuilder
     private func canvasStage(in stageSize: CGSize) -> some View {
-        let img = baseImage ?? initialPreview
-        let imgSize = img?.size ?? CGSize(width: 1, height: 1)
-        let fitSize = aspectFitSize(content: imgSize, container: CGSize(width: max(80, stageSize.width - 20), height: max(80, stageSize.height - 16)))
-
         ZStack {
             if let displayImg = (showOriginal ? baseImage : (cutoutImage ?? baseImage)) {
-                ZStack {
-                    backdropView
-                        .frame(width: fitSize.width, height: fitSize.height)
-
-                    Image(uiImage: displayImg)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: fitSize.width, height: fitSize.height)
-
-                    // Live translucent green/red stroke preview
-                    if !liveStrokePoints.isEmpty {
-                        strokeOverlay(in: fitSize)
-                            .frame(width: fitSize.width, height: fitSize.height)
-                            .allowsHitTesting(false)
+                MattingInteractiveCanvas(
+                    displayImage: displayImg,
+                    backdropUIColor: currentBackdropUIColor,
+                    isPanOnlyMode: toolMode == .pan,
+                    isDrawingEnabled: sessionId != nil && !isInitializing && !isBusy,
+                    strokeUIColor: UIColor(toolMode.tint.opacity(0.62)),
+                    isManualBrush: toolMode.isManual,
+                    manualRadius: manualRadius,
+                    resetZoomToken: resetZoomToken,
+                    clearStrokeToken: clearStrokeToken,
+                    onStrokeComplete: { pts in
+                        Task { await submitStroke(pts) }
+                    },
+                    onTransformedChanged: { zoomed in
+                        isCanvasZoomed = zoomed
                     }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
                 )
-                .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
-                .contentShape(Rectangle())
-                // Gesture attached in local unscaled image space BEFORE scaleEffect/offset for 100% exact coordinates!
-                .gesture(
-                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                        .onChanged { value in
-                            guard sessionId != nil, !isInitializing, !isBusy else { return }
-                            if toolMode == .pan {
-                                panOffset = CGSize(
-                                    width: lastPanOffset.width + value.translation.width * zoomScale,
-                                    height: lastPanOffset.height + value.translation.height * zoomScale
-                                )
-                                return
-                            }
-                            let nx = min(1, max(0, value.location.x / max(1, fitSize.width)))
-                            let ny = min(1, max(0, value.location.y / max(1, fitSize.height)))
-                            let pt = CGPoint(x: nx, y: ny)
-                            if let last = liveStrokePoints.last {
-                                let dx = pt.x - last.x
-                                let dy = pt.y - last.y
-                                if dx * dx + dy * dy > 0.00002 {
-                                    liveStrokePoints.append(pt)
-                                }
-                            } else {
-                                liveStrokePoints = [pt]
-                            }
-                        }
-                        .onEnded { _ in
-                            if toolMode == .pan {
-                                lastPanOffset = panOffset
-                                return
-                            }
-                            let pts = liveStrokePoints
-                            guard !pts.isEmpty else { return }
-                            Task { await submitStroke(pts) }
-                        }
-                )
-                .scaleEffect(zoomScale)
-                .offset(panOffset)
+                .frame(width: stageSize.width, height: stageSize.height)
             }
 
             if isInitializing {
@@ -475,56 +806,16 @@ struct PhotoMattingSheet: View {
         }
         .frame(width: stageSize.width, height: stageSize.height)
         .clipped()
-        .simultaneousGesture(
-            MagnificationGesture()
-                .onChanged { val in
-                    let next = min(6.0, max(1.0, lastZoomScale * val))
-                    zoomScale = next
-                    if next <= 1.01 {
-                        panOffset = .zero
-                        lastPanOffset = .zero
-                    }
-                }
-                .onEnded { _ in
-                    lastZoomScale = zoomScale
-                }
-        )
     }
 
-    @ViewBuilder
-    private var backdropView: some View {
+    private var currentBackdropUIColor: UIColor? {
         if isCustomBg {
-            customColor
-        } else if let preset = MattingColorPreset.all.first(where: { $0.hex == selectedBgHex }), !preset.hex.isEmpty {
-            preset.color
-        } else {
-            CheckerboardView()
+            return UIColor(customColor)
         }
-    }
-
-    private func strokeOverlay(in size: CGSize) -> some View {
-        let isSmart = !toolMode.isManual
-        let lw = isSmart
-            ? max(10, 0.022 * max(size.width, size.height))
-            : max(8, CGFloat(manualRadius) * max(size.width, size.height) * 2)
-
-        return Canvas { ctx, _ in
-            guard let first = liveStrokePoints.first else { return }
-            let col = toolMode.tint.opacity(0.62)
-            if liveStrokePoints.count == 1 {
-                let cx = first.x * size.width
-                let cy = first.y * size.height
-                let rect = CGRect(x: cx - lw / 2, y: cy - lw / 2, width: lw, height: lw)
-                ctx.fill(Path(ellipseIn: rect), with: .color(col))
-            } else {
-                var p = Path()
-                p.move(to: CGPoint(x: first.x * size.width, y: first.y * size.height))
-                for pt in liveStrokePoints.dropFirst() {
-                    p.addLine(to: CGPoint(x: pt.x * size.width, y: pt.y * size.height))
-                }
-                ctx.stroke(p, with: .color(col), style: StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round))
-            }
+        if let preset = MattingColorPreset.all.first(where: { $0.hex == selectedBgHex }), !preset.hex.isEmpty {
+            return UIColor(preset.color)
         }
+        return nil
     }
 
     // MARK: - Bottom Liquid Glass Controls
@@ -547,18 +838,18 @@ struct PhotoMattingSheet: View {
                 .liquidGlassCapsule()
             } else {
                 Text(toolMode == .pan
-                     ? "拖动查看细节，双指缩放 · 切回画笔即可继续抠图"
-                     : "智能画笔：大体涂抹或轻点想保留/去除的区域，AI 自动精准选中边缘")
+                     ? "单指/双指均可缩放与拖动固定位置 · 切回画笔即可精修细节"
+                     : "单指智能涂抹选区 · 随时双指放大并拖动固定位置，方便精修细节")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(.white.opacity(0.62))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
 
-            // Row 1: Rich Background Color Swatches + Custom ColorPicker + History controls
+            // Row 1: Rich Background Color Swatches (cleanly clipped & edge-faded inside capsule!) + History controls
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 7) {
                         ForEach(MattingColorPreset.all) { preset in
                             let isSelected = !isCustomBg && selectedBgHex == preset.hex
                             Button {
@@ -607,20 +898,26 @@ struct PhotoMattingSheet: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 12)
                 }
+                .mask(
+                    HStack(spacing: 0) {
+                        LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 14)
+                        Color.black
+                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 14)
+                    }
+                )
+                .padding(.horizontal, 3)
                 .frame(height: 36)
+                .clipShape(Capsule())
                 .liquidGlassCapsule()
 
-                if zoomScale > 1.02 || panOffset != .zero {
+                if isCanvasZoomed {
                     Button {
                         Haptics.light()
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                            zoomScale = 1.0
-                            lastZoomScale = 1.0
-                            panOffset = .zero
-                            lastPanOffset = .zero
-                        }
+                        resetZoomToken += 1
                     } label: {
                         Text("1:1")
                             .font(.system(size: 11.5, weight: .bold))
@@ -780,7 +1077,7 @@ struct PhotoMattingSheet: View {
             statusText = "微调失败"
             showToast(error.localizedDescription)
         }
-        liveStrokePoints = []
+        clearStrokeToken += 1
         isBusy = false
     }
 
