@@ -650,7 +650,12 @@ struct ContentView: View {
             _ = try await HubAPI.shared.restoreTrash(settings: settings, ids: ids)
             let idSet = Set(ids)
             await MainActor.run {
+                let restored = trashAssets.filter { idSet.contains($0.id) }
                 trashAssets.removeAll { idSet.contains($0.id) }
+                if !restored.isEmpty {
+                    randomAssets.removeAll { idSet.contains($0.id) }
+                    randomAssets.insert(contentsOf: restored, at: 0)
+                }
                 selectedTrashIds.subtract(idSet)
                 trashTotal = max(0, trashTotal - ids.count)
                 if viewerOpen && viewerIsTrash {
@@ -658,7 +663,7 @@ struct ContentView: View {
                     else if viewerIndex >= trashAssets.count { viewerIndex = trashAssets.count - 1 }
                 }
                 Haptics.success()
-                showToast("已恢复 \(ids.count) 张图片")
+                showToast("已恢复 \(ids.count) 张图片，已置顶到随机图库最前")
             }
         } catch {
             await MainActor.run { showToast("恢复失败: \(error.localizedDescription)") }
