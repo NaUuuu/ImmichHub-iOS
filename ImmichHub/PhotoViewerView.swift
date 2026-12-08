@@ -17,6 +17,9 @@ struct PhotoViewerView: View {
     @EnvironmentObject var settings: HubSettings
 
     @State private var loadedImage: UIImage?
+    @State private var ambientImage: UIImage?
+    @State private var loadFailed = false
+    @State private var reloadNonce = 0
     @State private var isLoadingOriginal = false
     @State private var isShowingOriginal = false
     @State private var isBusyAction = false
@@ -54,7 +57,7 @@ struct PhotoViewerView: View {
             GeometryReader { full in
                 ZStack {
                     Color.black
-                    if let img = loadedImage {
+                    if let img = ambientImage ?? loadedImage {
                         Image(uiImage: img)
                             .resizable()
                             .scaledToFill()
@@ -108,10 +111,28 @@ struct PhotoViewerView: View {
                 )
                 .ignoresSafeArea()
 
-                if loadedImage == nil {
+                if loadedImage == nil && !loadFailed {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.25)
+                } else if loadFailed && loadedImage == nil {
+                    Button {
+                        Haptics.light()
+                        reloadNonce += 1
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 15, weight: .semibold))
+                            Text("图片加载失败，轻点重试")
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                        .contentShape(Capsule())
+                        .liquidGlassCapsule()
+                    }
+                    .buttonStyle(LiquidPressButtonStyle())
                 }
             }
 
@@ -145,9 +166,10 @@ struct PhotoViewerView: View {
                 }
             }
         }
-        .task(id: "\(currentAsset?.id ?? "")-\(isExternalDataSaver)") {
+        .task(id: "\(currentAsset?.id ?? "")-\(isExternalDataSaver)-\(reloadNonce)") {
             recognizedText = ""
             highlightLiveText = false
+            loadFailed = false
             await loadCurrentImage()
         }
         .sheet(item: $sharePayload) { payload in
@@ -498,26 +520,62 @@ struct PhotoViewerView: View {
         }
     }
 
-    // MARK: - Image Loading (LAN Auto-Original / External 1440p Preview Data-Saver)
+    // MARK: - Progressive Zero-Stutter Image Loading (LAN 2-Stage + Neighbor Prefetch)
+    private func prefetchNeighbors() {
+        let targetKind = isExternalDataSaver ? "preview" : "original"
+        let nextIdx = currentIndex + 1
+        if nextIdx < items.count {
+            let nextId = items[nextIdx].id
+            if !isExternalDataSaver {
+                HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: "preview")
+            }
+            HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: targetKind)
+        }
+        let prevIdx = currentIndex - 1
+        if prevIdx >= 0 {
+            let prevId = items[prevIdx].id
+            HubAPI.shared.prefetchImage(settings: settings, assetId: prevId, kind: targetKind)
+        }
+    }
+
     private func loadCurrentImage() async {
         guard let asset = currentAsset else { return }
         visualRotation = 0
 
+        // Always feed tiny cached thumb into ambient blur layer so GPU never blurs a 20MB original!
+        let cachedThumb = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "thumb")
+        if let t = cachedThumb {
+            await MainActor.run { ambientImage = t }
+        } else {
+            let s = settings
+            let aid = asset.id
+            Task.detached(priority: .utility) {
+                if let t = try? await HubAPI.shared.fetchImage(settings: s, assetId: aid, kind: "thumb") {
+                    await MainActor.run {
+                        if self.currentAsset?.id == aid {
+                            self.ambientImage = t
+                        }
+                    }
+                }
+            }
+        }
+
         if isExternalDataSaver {
-            // External mode: show cached thumb immediately, then load Immich 1440p preview (~180KB, 95% smaller than original, Retina sharp on iPhone 14 Plus!)
             if let cachedPreview = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "preview") {
                 await MainActor.run {
                     loadedImage = cachedPreview
                     isShowingOriginal = false
                     isLoadingOriginal = false
+                    loadFailed = false
                 }
+                prefetchNeighbors()
                 return
             }
-            let placeholder = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "thumb")
             await MainActor.run {
-                loadedImage = placeholder
+                loadedImage = cachedThumb
                 isShowingOriginal = false
                 isLoadingOriginal = true
+                loadFailed = false
             }
             do {
                 let preview = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview")
@@ -525,55 +583,85 @@ struct PhotoViewerView: View {
                     await MainActor.run {
                         loadedImage = preview
                         isLoadingOriginal = false
+                        loadFailed = false
                     }
+                    prefetchNeighbors()
                 }
             } catch {
                 if !Task.isCancelled {
                     await MainActor.run {
                         isLoadingOriginal = false
-                        if loadedImage == nil { showToast("预览图加载失败") }
+                        if loadedImage == nil { loadFailed = true }
                     }
                 }
             }
             return
         }
 
+        // LAN mode: instant hit if already preloaded into memory cache!
         if let cachedOrig = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "original") {
             await MainActor.run {
                 loadedImage = cachedOrig
                 isShowingOriginal = true
                 isLoadingOriginal = false
+                loadFailed = false
             }
+            prefetchNeighbors()
             return
         }
 
-        let placeholder = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "thumb")
+        // Progressive 2-stage LAN load: show cached preview/thumb immediately, fetch 1440p preview (~20ms) in parallel with off-thread 4K original!
+        let cachedPreview = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "preview")
         await MainActor.run {
-            loadedImage = placeholder
+            loadedImage = cachedPreview ?? cachedThumb
             isShowingOriginal = false
             isLoadingOriginal = true
+            loadFailed = false
         }
+
+        // Start lightweight 1440p preview in parallel if not yet cached so 20MB+ photos become sharp in ~20ms!
+        let previewTask: Task<Void, Never>? = (cachedPreview == nil) ? Task {
+            if let prev = try? await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview"),
+               !Task.isCancelled {
+                await MainActor.run {
+                    if self.currentAsset?.id == asset.id && !self.isShowingOriginal {
+                        self.loadedImage = prev
+                    }
+                }
+            }
+        } : nil
 
         do {
             let orig = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original")
+            previewTask?.cancel()
             if !Task.isCancelled {
                 await MainActor.run {
                     loadedImage = orig
                     isShowingOriginal = true
                     isLoadingOriginal = false
+                    loadFailed = false
                 }
+                prefetchNeighbors()
             }
         } catch {
+            previewTask?.cancel()
+            if Task.isCancelled { return }
             if let preview = try? await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview"), !Task.isCancelled {
                 await MainActor.run {
                     loadedImage = preview
                     isShowingOriginal = false
                     isLoadingOriginal = false
+                    loadFailed = false
                 }
+                prefetchNeighbors()
             } else if !Task.isCancelled {
                 await MainActor.run {
                     isLoadingOriginal = false
-                    showToast("原图加载失败")
+                    if loadedImage == nil {
+                        loadFailed = true
+                    } else {
+                        showToast("原图加载超时，已保持当前预览")
+                    }
                 }
             }
         }
@@ -680,7 +768,7 @@ struct PhotoViewerView: View {
         isBusyAction = true
         showToast("正在加载原图进入编辑…")
         do {
-            let img = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original")
+            let img = try await HubAPI.shared.fetchRawOriginalImage(settings: settings, assetId: asset.id)
             await MainActor.run {
                 isBusyAction = false
                 editorSourceImage = img

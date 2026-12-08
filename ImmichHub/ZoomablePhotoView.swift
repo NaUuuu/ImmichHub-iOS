@@ -172,12 +172,16 @@ struct ZoomablePhotoView: UIViewRepresentable {
                 }
             }
 
-            // Trigger automatic on-device VisionKit OCR whenever a new or higher-resolution image arrives
+            // Trigger automatic on-device VisionKit OCR only on sharp preview/original images (skip tiny placeholder thumbs!)
             if let img = img {
-                let sig = "\(assetKey)|\(Int(img.size.width * img.scale))x\(Int(img.size.height * img.scale))"
-                if sig != lastAnalyzedSignature {
-                    lastAnalyzedSignature = sig
-                    runLiveTextAnalysis(on: img, expectedSignature: sig)
+                let pxW = Int(img.size.width * img.scale)
+                let pxH = Int(img.size.height * img.scale)
+                if max(pxW, pxH) >= 550 {
+                    let sig = "\(assetKey)|\(pxW)x\(pxH)"
+                    if sig != lastAnalyzedSignature {
+                        lastAnalyzedSignature = sig
+                        runLiveTextAnalysis(on: img, expectedSignature: sig)
+                    }
                 }
             } else {
                 liveTextTask?.cancel()
@@ -190,8 +194,8 @@ struct ZoomablePhotoView: UIViewRepresentable {
             guard let analyzer = liveTextAnalyzer, let interaction = liveTextInteraction else { return }
             liveTextTask?.cancel()
             liveTextTask = Task { [weak self] in
-                // Small debounce when upgrading thumb -> original so rapid swipes stay effortless
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                // Short debounce when upgrading preview -> original so OCR runs cleanly once without stutter
+                try? await Task.sleep(nanoseconds: 220_000_000)
                 if Task.isCancelled { return }
                 let config = ImageAnalyzer.Configuration([.text, .machineReadableCode])
                 do {

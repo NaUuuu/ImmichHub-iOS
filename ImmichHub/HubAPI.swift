@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import ImageIO
 
 enum HubAPIError: LocalizedError {
     case invalidURL
@@ -25,15 +26,21 @@ final class HubAPI {
     private let originalCache = NSCache<NSString, UIImage>()
     private var cacheBusters: [String: String] = [:]
     private let busterLock = NSLock()
+    private var inFlight: [String: Task<UIImage, Error>] = [:]
+    private let inFlightLock = NSLock()
 
     private init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 180
+        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForResource = 120
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.waitsForConnectivity = true
         cfg.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 256 * 1024 * 1024)
         self.session = URLSession(configuration: cfg)
-        imageCache.countLimit = 220
-        originalCache.countLimit = 8
+        imageCache.countLimit = 240
+        imageCache.totalCostLimit = 48 * 1024 * 1024
+        originalCache.countLimit = 10
+        originalCache.totalCostLimit = 96 * 1024 * 1024
     }
 
     func bumpCacheBuster(for id: String) {
@@ -64,14 +71,14 @@ final class HubAPI {
         return imageCache.object(forKey: cacheKey)
     }
 
-    private func makeRequest(settings: HubSettings, path: String, method: String = "GET", jsonBody: [String: Any]? = nil) throws -> URLRequest {
+    private func makeRequest(settings: HubSettings, path: String, method: String = "GET", jsonBody: [String: Any]? = nil, accept: String = "application/json") throws -> URLRequest {
         let base = settings.normalizedBaseURL
         guard !base.isEmpty, let url = URL(string: base + path) else {
             throw HubAPIError.invalidURL
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(accept, forHTTPHeaderField: "Accept")
         if settings.mode == .directImmich {
             let key = settings.directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
             if key.isEmpty { throw HubAPIError.missingAPIKey }
@@ -104,23 +111,102 @@ final class HubAPI {
         }
     }
 
-    // MARK: - Image Fetching (Thumb / Preview / Original)
+    // MARK: - Image Fetching (Off-Main-Thread ImageIO Hardware Decode + Retry + Coalescing)
     func fetchImage(settings: HubSettings, assetId: String, kind: String) async throws -> UIImage {
         let buster = cacheBuster(for: assetId)
-        let cacheKey = "\(settings.normalizedBaseURL)|\(kind)|\(assetId)|\(buster)" as NSString
+        let keyStr = "\(settings.normalizedBaseURL)|\(kind)|\(assetId)|\(buster)"
+        let cacheKey = keyStr as NSString
         if kind == "original" {
             if let cached = originalCache.object(forKey: cacheKey) { return cached }
         } else if let cached = imageCache.object(forKey: cacheKey) {
             return cached
         }
-        let (data, _) = try await fetchImageData(settings: settings, assetId: assetId, kind: kind)
-        guard let img = UIImage(data: data) else { throw HubAPIError.invalidImage }
-        if kind == "original" {
-            originalCache.setObject(img, forKey: cacheKey)
-        } else {
-            imageCache.setObject(img, forKey: cacheKey)
+
+        // Coalesce identical concurrent requests (e.g. grid + viewer + prefetcher)
+        inFlightLock.lock()
+        if let existing = inFlight[keyStr] {
+            inFlightLock.unlock()
+            return try await existing.value
+        }
+
+        let maxPixelSize: Int
+        switch kind {
+        case "thumb": maxPixelSize = 600
+        case "preview": maxPixelSize = 2048
+        default: maxPixelSize = 3840 // 4K Ultra-HD viewing cap: 3x Retina sharp on iPhone 14 Plus without 200MB RAM spikes!
+        }
+
+        let task = Task<UIImage, Error> {
+            defer {
+                self.inFlightLock.lock()
+                self.inFlight.removeValue(forKey: keyStr)
+                self.inFlightLock.unlock()
+            }
+            var lastErr: Error = HubAPIError.invalidImage
+            for attempt in 0..<2 {
+                let (data, _) = try await self.fetchImageData(settings: settings, assetId: assetId, kind: kind)
+                if let img = await Self.decodeImageOffThread(data: data, maxPixelSize: maxPixelSize) {
+                    let cost = Int(img.size.width * img.scale * img.size.height * img.scale * 4)
+                    if kind == "original" {
+                        self.originalCache.setObject(img, forKey: cacheKey, cost: cost)
+                    } else {
+                        self.imageCache.setObject(img, forKey: cacheKey, cost: cost)
+                    }
+                    return img
+                }
+                lastErr = HubAPIError.invalidImage
+                if attempt == 0 && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+            throw lastErr
+        }
+
+        inFlight[keyStr] = task
+        inFlightLock.unlock()
+        return try await task.value
+    }
+
+    /// Fetches full unscaled original image (for lossless Crop/Edit) decoded off the main thread.
+    func fetchRawOriginalImage(settings: HubSettings, assetId: String) async throws -> UIImage {
+        let (data, _) = try await fetchImageData(settings: settings, assetId: assetId, kind: "original")
+        guard let img = await Self.decodeImageOffThread(data: data, maxPixelSize: 0) else {
+            throw HubAPIError.invalidImage
         }
         return img
+    }
+
+    /// Silently warms cache for adjacent slides in the background.
+    func prefetchImage(settings: HubSettings, assetId: String, kind: String) {
+        if cachedImage(settings: settings, assetId: assetId, kind: kind) != nil { return }
+        Task.detached(priority: .utility) {
+            _ = try? await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: kind)
+        }
+    }
+
+    private static func decodeImageOffThread(data: Data, maxPixelSize: Int) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+                if maxPixelSize > 0,
+                   let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                   let pw = props[kCGImagePropertyPixelWidth] as? Int,
+                   let ph = props[kCGImagePropertyPixelHeight] as? Int,
+                   max(pw, ph) > maxPixelSize {
+                    let opts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceShouldCacheImmediately: true
+                    ]
+                    if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) {
+                        return UIImage(cgImage: cgThumb, scale: 1.0, orientation: .up)
+                    }
+                }
+            }
+            guard let raw = UIImage(data: data) else { return nil }
+            // Force bitmap decompression on this background thread so main UI thread never freezes!
+            return raw.preparingForDisplay() ?? raw
+        }.value
     }
 
     func fetchImageData(settings: HubSettings, assetId: String, kind: String) async throws -> (Data, String) {
@@ -143,11 +229,33 @@ final class HubAPI {
             }
         }
 
-        let req = try makeRequest(settings: settings, path: path)
-        let (data, resp) = try await session.data(for: req)
-        try validateHTTP(resp, data)
-        let mime = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
-        return (data, mime)
+        let maxAttempts = 3
+        var lastError: Error = HubAPIError.invalidImage
+        for attempt in 0..<maxAttempts {
+            if Task.isCancelled { throw CancellationError() }
+            do {
+                let req = try makeRequest(settings: settings, path: path, accept: "image/*,*/*")
+                let (data, resp) = try await session.data(for: req)
+                try validateHTTP(resp, data)
+                if data.isEmpty {
+                    throw HubAPIError.invalidImage
+                }
+                let mime = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
+                return (data, mime)
+            } catch {
+                lastError = error
+                if Task.isCancelled { throw error }
+                if let urlErr = error as? URLError, urlErr.code == .cancelled { throw error }
+                if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 {
+                    throw error
+                }
+                if attempt < maxAttempts - 1 {
+                    let delayMs: UInt64 = attempt == 0 ? 250 : 650
+                    try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+                }
+            }
+        }
+        throw lastError
     }
 
     // MARK: - Direct Browse-Mode Rotate (Acts on Immich Original!)

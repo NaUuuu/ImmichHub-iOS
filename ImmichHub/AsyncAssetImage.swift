@@ -9,6 +9,7 @@ struct AsyncAssetImage: View {
     @EnvironmentObject var settings: HubSettings
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var retryNonce = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -19,12 +20,23 @@ struct AsyncAssetImage: View {
                         .aspectRatio(contentMode: contentMode)
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
-                        .transition(.opacity.animation(.easeOut(duration: 0.2)))
+                        .transition(.opacity.animation(.easeOut(duration: 0.18)))
                 } else if failed {
                     Color(white: 0.11)
-                    Image(systemName: "exclamationmark.triangle")
-                        .foregroundColor(.red.opacity(0.75))
-                        .font(.title3)
+                    VStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .foregroundColor(.white.opacity(0.65))
+                            .font(.system(size: 16, weight: .semibold))
+                        Text("重试")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.white.opacity(0.5))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        Haptics.light()
+                        retryNonce += 1
+                    }
                 } else {
                     Color(white: 0.08)
                     ProgressView()
@@ -35,19 +47,36 @@ struct AsyncAssetImage: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
-        .task(id: "\(assetId)-\(kind)-\(refreshToken)-\(settings.normalizedBaseURL)") {
+        .task(id: "\(assetId)-\(kind)-\(refreshToken)-\(retryNonce)-\(settings.normalizedBaseURL)") {
             await load()
         }
     }
 
     private func load() async {
-        failed = false
+        // Fast path: already in memory cache -> display synchronously with zero flash
+        if let cached = HubAPI.shared.cachedImage(settings: settings, assetId: assetId, kind: kind) {
+            await MainActor.run {
+                self.failed = false
+                self.image = cached
+            }
+            return
+        }
+
+        await MainActor.run { self.failed = false }
         do {
             let loaded = try await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: kind)
             if !Task.isCancelled {
                 await MainActor.run { self.image = loaded }
             }
         } catch {
+            if Task.isCancelled { return }
+            // Automatic fallback: if thumb failed, try preview before giving up
+            if kind == "thumb",
+               let fallback = try? await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: "preview"),
+               !Task.isCancelled {
+                await MainActor.run { self.image = fallback }
+                return
+            }
             if !Task.isCancelled {
                 await MainActor.run { self.failed = true }
             }
