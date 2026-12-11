@@ -47,7 +47,7 @@ struct AsyncAssetImage: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
-        .task(id: "\(assetId)-\(kind)-\(refreshToken)-\(retryNonce)-\(settings.normalizedBaseURL)") {
+        .task(id: "\(assetId)-\(kind)-\(refreshToken)-\(retryNonce)-\(settings.activeRoute)-\(settings.normalizedBaseURL)") {
             await load()
         }
     }
@@ -64,15 +64,16 @@ struct AsyncAssetImage: View {
 
         await MainActor.run { self.failed = false }
         do {
-            let loaded = try await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: kind)
+            let loaded = try await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: kind, highPriority: false)
             if !Task.isCancelled {
                 await MainActor.run { self.image = loaded }
             }
         } catch {
             if Task.isCancelled { return }
-            // Automatic fallback: if thumb failed, try preview before giving up
-            if kind == "thumb",
-               let fallback = try? await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: "preview"),
+            // On LAN only: if thumb failed, try preview before giving up.
+            // On WAN: never inflate grid traffic by falling back to full preview (server already downscales fallbacks).
+            if kind == "thumb", !settings.isExternalDataSaver,
+               let fallback = try? await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: "preview", highPriority: false),
                !Task.isCancelled {
                 await MainActor.run { self.image = fallback }
                 return

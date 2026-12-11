@@ -45,6 +45,35 @@ enum ActiveRouteKind: Equatable {
     }
 }
 
+enum WANImageQuality: String, CaseIterable, Identifiable {
+    case eco = "eco"
+    case fast = "fast"
+    case balanced = "balanced"
+    case raw = "raw"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .eco: return "超省极速 (约 50KB)"
+        case .fast: return "省流极速 (约 75KB · 推荐)"
+        case .balanced: return "高清均衡 (约 110KB)"
+        case .raw: return "1440p 原预览 (约 280KB)"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .eco: return "超省流"
+        case .fast: return "省流"
+        case .balanced: return "均衡省流"
+        case .raw: return "1440p"
+        }
+    }
+
+    var queryValue: String { rawValue }
+}
+
 struct AssetItem: Identifiable, Hashable, Codable {
     var id: String
     var name: String
@@ -103,6 +132,7 @@ final class HubSettings: ObservableObject {
 
     @AppStorage("randomCount") var randomCount: Int = 50
     @AppStorage("gridColumns") var gridColumns: Int = 2
+    @AppStorage("wanImageQuality") var wanQualityRaw: String = WANImageQuality.fast.rawValue
 
     // Live active resolved endpoint for HubServer mode
     @Published var activeRoute: ActiveRouteKind = .discovering
@@ -116,6 +146,42 @@ final class HubSettings: ObservableObject {
     var routePreference: RoutePreference {
         get { RoutePreference(rawValue: routePrefRaw) ?? .auto }
         set { routePrefRaw = newValue.rawValue; objectWillChange.send() }
+    }
+
+    var wanQuality: WANImageQuality {
+        get { WANImageQuality(rawValue: wanQualityRaw) ?? .fast }
+        set { wanQualityRaw = newValue.rawValue; objectWillChange.send() }
+    }
+
+    /// True when connected to our ImmichHub server via the external (WAN/frp) route.
+    var isHubExternalWAN: Bool {
+        mode == .hubServer && activeRoute == .external
+    }
+
+    /// True whenever the active route is over WAN (Hub external or Direct Immich non-LAN host).
+    var isExternalDataSaver: Bool {
+        if mode == .hubServer {
+            return activeRoute == .external
+        }
+        return !Self.isLocalLANURL(directImmichURL)
+    }
+
+    static func isLocalLANURL(_ raw: String) -> Bool {
+        let norm = normalizeURL(raw)
+        guard let host = URL(string: norm)?.host?.lowercased(), !host.isEmpty else { return true }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") {
+            return true
+        }
+        if host.hasPrefix("192.168.") || host.hasPrefix("10.") {
+            return true
+        }
+        if host.hasPrefix("172.") {
+            let parts = host.split(separator: ".")
+            if parts.count == 4, let second = Int(parts[1]), (16...31).contains(second) {
+                return true
+            }
+        }
+        return false
     }
 
     static var appVersionString: String {

@@ -11,6 +11,9 @@ final class NetworkRouteManager: ObservableObject {
     private let monitorQueue = DispatchQueue(label: "com.immichhub.pathmonitor")
     private var lastIsCellular: Bool?
     private var lastIsWiFi: Bool?
+    private var lastResolvedAt: Date?
+    private var lastResolvedCellular: Bool?
+    private var lastResolvedWiFi: Bool?
     private var isResolving = false
 
     private var onRouteChangedCallback: (() -> Void)?
@@ -28,7 +31,7 @@ final class NetworkRouteManager: ObservableObject {
                 self.lastIsWiFi = isWifi
                 Task { @MainActor in
                     let prev = settings.activeResolvedURL
-                    await self.resolveBestRoute(settings: settings)
+                    await self.resolveBestRoute(settings: settings, force: true)
                     if settings.activeResolvedURL != prev && !settings.activeResolvedURL.isEmpty {
                         self.onRouteChangedCallback?()
                     }
@@ -39,16 +42,30 @@ final class NetworkRouteManager: ObservableObject {
     }
 
     @MainActor
-    func resolveBestRoute(settings: HubSettings) async {
+    func resolveBestRoute(settings: HubSettings, force: Bool = false) async {
         guard settings.mode == .hubServer else {
             settings.activeRoute = settings.normalizedBaseURL.isEmpty ? .offline : .lan
             return
         }
         if isResolving { return }
+
+        // Skip redundant discovery on quick app resumes if route is already healthy on the same network interface
+        if !force,
+           (settings.activeRoute == .lan || settings.activeRoute == .external),
+           !settings.activeResolvedURL.isEmpty,
+           lastResolvedCellular == lastIsCellular,
+           lastResolvedWiFi == lastIsWiFi,
+           let ts = lastResolvedAt,
+           Date().timeIntervalSince(ts) < 120 {
+            return
+        }
+
         isResolving = true
         defer { isResolving = false }
 
-        settings.activeRoute = .discovering
+        if settings.activeResolvedURL.isEmpty || force {
+            settings.activeRoute = .discovering
+        }
         let pref = settings.routePreference
         // Discard any previously cached IPv6 URL (e.g. link-local fe80::) so we always resolve IPv4 on LAN
         var cachedLAN = HubSettings.normalizeURL(settings.hubLANURL)
@@ -58,31 +75,40 @@ final class NetworkRouteManager: ObservableObject {
         }
         let extURL = HubSettings.normalizeURL(settings.hubExternalURL)
 
-        // 1. Explicit External-Only or Cellular network -> go directly to External URL
+        // 1. Explicit External-Only or Cellular network -> go directly to External URL (zero LAN wait)
         let onCellularOnly = (lastIsCellular == true && lastIsWiFi != true)
         if pref == .externalOnly || (pref == .auto && onCellularOnly) {
-            if !extURL.isEmpty, await probeHealth(baseURL: extURL, timeout: 4.0) != nil {
+            if !extURL.isEmpty, let health = await probeHealth(baseURL: extURL, timeout: 4.0) {
+                applyHealthResult(settings: settings, baseURL: extURL, health: health, kind: .external)
+                return
+            }
+            if !extURL.isEmpty && (pref == .externalOnly || onCellularOnly) {
                 settings.activeResolvedURL = extURL
                 settings.activeRoute = .external
+                markResolved()
                 return
             }
             if pref == .externalOnly {
-                settings.activeResolvedURL = extURL
-                settings.activeRoute = extURL.isEmpty ? .offline : .external
+                settings.activeResolvedURL = ""
+                settings.activeRoute = .offline
                 return
             }
         }
 
-        // 2. Fast-path: probe cached LAN URL first (1.2s timeout)
-        if !cachedLAN.isEmpty, let health = await probeHealth(baseURL: cachedLAN, timeout: 1.2) {
+        // 2. Fast-path: probe cached LAN URL first (0.65s timeout on local Wi-Fi is plenty)
+        if !cachedLAN.isEmpty, let health = await probeHealth(baseURL: cachedLAN, timeout: 0.65) {
             applyHealthResult(settings: settings, baseURL: cachedLAN, health: health, kind: .lan)
             return
         }
 
-        // 3. Zero-config LAN discovery: run Bonjour (_immichhub._tcp) and UDP broadcast concurrently
-        if let discovered = await discoverOnLAN(timeoutSeconds: 2.2) {
+        // 3. Parallel LAN discovery (1.0s) + External probe so non-home Wi-Fi never stalls 3.4s!
+        let canUseExternal = (pref != .lanOnly && !extURL.isEmpty)
+        async let lanDiscovered = discoverOnLAN(timeoutSeconds: 1.0)
+        async let extProbe: HubHealthResponse? = canUseExternal ? probeHealth(baseURL: extURL, timeout: 3.5) : nil
+
+        if let discovered = await lanDiscovered {
             let discoveredURL = HubSettings.normalizeURL(discovered.url)
-            if !discoveredURL.isEmpty, !Self.isIPv6URL(discoveredURL), let health = await probeHealth(baseURL: discoveredURL, timeout: 1.8) {
+            if !discoveredURL.isEmpty, !Self.isIPv6URL(discoveredURL), let health = await probeHealth(baseURL: discoveredURL, timeout: 1.2) {
                 applyHealthResult(settings: settings, baseURL: discoveredURL, health: health, kind: .lan)
                 return
             } else if !discoveredURL.isEmpty, !Self.isIPv6URL(discoveredURL) {
@@ -92,26 +118,37 @@ final class NetworkRouteManager: ObservableObject {
                 }
                 settings.activeResolvedURL = discoveredURL
                 settings.activeRoute = .lan
+                markResolved()
                 return
             }
         }
 
-        // 4. Fallback to External URL (frp) when away from home LAN
+        // 4. Fallback to External URL (already probed in parallel above!)
         if pref != .lanOnly {
             let latestExt = HubSettings.normalizeURL(settings.hubExternalURL)
             if !latestExt.isEmpty {
-                if let health = await probeHealth(baseURL: latestExt, timeout: 4.0) {
+                if latestExt == extURL, let health = await extProbe {
                     applyHealthResult(settings: settings, baseURL: latestExt, health: health, kind: .external)
                     return
                 }
-                // Even if probe timed out briefly, keep external URL selected so user can retry
+                if latestExt != extURL, let health = await probeHealth(baseURL: latestExt, timeout: 3.5) {
+                    applyHealthResult(settings: settings, baseURL: latestExt, health: health, kind: .external)
+                    return
+                }
                 settings.activeResolvedURL = latestExt
                 settings.activeRoute = .external
+                markResolved()
                 return
             }
         }
 
         settings.activeRoute = .offline
+    }
+
+    private func markResolved() {
+        lastResolvedAt = Date()
+        lastResolvedCellular = lastIsCellular
+        lastResolvedWiFi = lastIsWiFi
     }
 
     @MainActor
@@ -128,6 +165,7 @@ final class NetworkRouteManager: ObservableObject {
         }
         settings.activeResolvedURL = baseURL
         settings.activeRoute = kind
+        markResolved()
     }
 
     private func probeHealth(baseURL: String, timeout: TimeInterval) async -> HubHealthResponse? {

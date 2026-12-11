@@ -319,7 +319,7 @@ struct ContentView: View {
                     HStack(spacing: 12) {
                         Button("自动搜索") {
                             Task {
-                                await NetworkRouteManager.shared.resolveBestRoute(settings: settings)
+                                await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
                                 await loadRandom()
                                 await refreshTrashCount()
                             }
@@ -774,10 +774,15 @@ struct SettingsSheet: View {
                                 Text(p.title).tag(p.rawValue)
                             }
                         }
+                        Picker("外网画质与省流", selection: $settings.wanQualityRaw) {
+                            ForEach(WANImageQuality.allCases) { q in
+                                Text(q.title).tag(q.rawValue)
+                            }
+                        }
                         Button {
                             scanning = true
                             Task {
-                                await NetworkRouteManager.shared.resolveBestRoute(settings: settings)
+                                await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
                                 await MainActor.run { scanning = false }
                             }
                         } label: {
@@ -791,7 +796,7 @@ struct SettingsSheet: View {
                     } header: {
                         Text("自动发现与内外网切换")
                     } footer: {
-                        Text("局域网 Wi-Fi 下自动发现 IPv4 服务端并自动加载无损原图；外网模式下网格用缩略图、单图用 1440p 高清预览（约 180KB，省流约 95%），编辑/下载/分享仍使用原图。")
+                        Text("局域网自动加载无损原图；外网由电脑端实时压缩为轻量化预览（默认约 75KB，较原预览再省 70%+ 流量），且关闭后台预加载、支持跨内外网复用本地缓存；单图顶部轻点「省流」可随时按需加载原图。")
                     }
 
                     Section {
@@ -843,7 +848,7 @@ struct SettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
                         Task {
-                            await NetworkRouteManager.shared.resolveBestRoute(settings: settings)
+                            await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
                             onSaved()
                             dismiss()
                         }

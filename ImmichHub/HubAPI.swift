@@ -18,16 +18,30 @@ enum HubAPIError: LocalizedError {
     }
 }
 
-final class HubAPI {
+final class HubAPI: @unchecked Sendable {
     static let shared = HubAPI()
 
+    private final class InFlightEntry: @unchecked Sendable {
+        let task: Task<UIImage, Error>
+        var waiters: Int = 0
+        init(task: Task<UIImage, Error>) { self.task = task }
+    }
+
     private let session: URLSession
+    private let wanSession: URLSession
     private let imageCache = NSCache<NSString, UIImage>()
     private let originalCache = NSCache<NSString, UIImage>()
     private var cacheBusters: [String: String] = [:]
     private let busterLock = NSLock()
-    private var inFlight: [String: Task<UIImage, Error>] = [:]
+    private var inFlight: [String: InFlightEntry] = [:]
     private let inFlightLock = NSLock()
+
+    // Persistent cross-route disk cache (keyed by assetId+kind+variant, shared between LAN and WAN!)
+    private let diskCacheDir: URL
+    private let diskQueue = DispatchQueue(label: "com.immichhub.diskcache", qos: .utility)
+    private var diskWriteCounter = 0
+    private let diskCacheMaxBytes: Int64 = 200 * 1024 * 1024
+    private let diskCacheTargetBytes: Int64 = 140 * 1024 * 1024
 
     private init() {
         let cfg = URLSessionConfiguration.default
@@ -35,20 +49,98 @@ final class HubAPI {
         cfg.timeoutIntervalForResource = 120
         cfg.httpMaximumConnectionsPerHost = 12
         cfg.waitsForConnectivity = true
-        cfg.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 256 * 1024 * 1024)
+        cfg.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024)
         self.session = URLSession(configuration: cfg)
-        imageCache.countLimit = 240
-        imageCache.totalCostLimit = 48 * 1024 * 1024
+
+        // Dedicated WAN session: 6 concurrent connections avoids TCP/frp congestion collapse on limited home upload
+        let wanCfg = URLSessionConfiguration.default
+        wanCfg.timeoutIntervalForRequest = 20
+        wanCfg.timeoutIntervalForResource = 75
+        wanCfg.httpMaximumConnectionsPerHost = 6
+        wanCfg.waitsForConnectivity = true
+        wanCfg.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 32 * 1024 * 1024)
+        self.wanSession = URLSession(configuration: wanCfg)
+
+        imageCache.countLimit = 280
+        imageCache.totalCostLimit = 56 * 1024 * 1024
         originalCache.countLimit = 10
         originalCache.totalCostLimit = 96 * 1024 * 1024
+
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = caches.appendingPathComponent("ImmichHubImageCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.diskCacheDir = dir
+    }
+
+    private func activeSession(for settings: HubSettings) -> URLSession {
+        settings.isExternalDataSaver ? wanSession : session
+    }
+
+    /// Executes a URLRequest with explicit task priority and instant socket cancellation when the Swift Task cancels.
+    private func performDataRequest(_ req: URLRequest, using sess: URLSession, priority: Float = URLSessionTask.defaultPriority) async throws -> (Data, URLResponse) {
+        final class TaskBox: @unchecked Sendable {
+            let lock = NSLock()
+            var dataTask: URLSessionDataTask?
+            var cancelled = false
+            var resumed = false
+        }
+        let box = TaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                func finish(_ result: Result<(Data, URLResponse), Error>) {
+                    box.lock.lock()
+                    let shouldResume = !box.resumed
+                    box.resumed = true
+                    box.lock.unlock()
+                    guard shouldResume else { return }
+                    continuation.resume(with: result)
+                }
+
+                let dt = sess.dataTask(with: req) { data, response, error in
+                    if let error = error {
+                        finish(.failure(error))
+                        return
+                    }
+                    guard let data = data, let response = response else {
+                        finish(.failure(HubAPIError.invalidImage))
+                        return
+                    }
+                    finish(.success((data, response)))
+                }
+                dt.priority = priority
+                box.lock.lock()
+                box.dataTask = dt
+                let alreadyCancelled = box.cancelled
+                box.lock.unlock()
+                if alreadyCancelled {
+                    finish(.failure(CancellationError()))
+                } else {
+                    dt.resume()
+                }
+            }
+        } onCancel: {
+            box.lock.lock()
+            box.cancelled = true
+            let dt = box.dataTask
+            box.lock.unlock()
+            dt?.cancel()
+        }
     }
 
     func bumpCacheBuster(for id: String) {
         busterLock.lock()
         cacheBusters[id] = String(Int(Date().timeIntervalSince1970 * 1000))
         busterLock.unlock()
-        imageCache.removeAllObjects()
-        originalCache.removeAllObjects()
+        // Only evict disk cache entries for this specific asset; keep all other cached photos intact!
+        let safeId = Self.sanitizeFilename(id)
+        diskQueue.async { [diskCacheDir] in
+            guard let files = try? FileManager.default.contentsOfDirectory(at: diskCacheDir, includingPropertiesForKeys: nil) else { return }
+            let suffix = "_\(safeId).img"
+            for url in files where url.lastPathComponent.hasSuffix(suffix) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     func cacheBuster(for id: String) -> String {
@@ -60,15 +152,119 @@ final class HubAPI {
     func clearImageCache() {
         imageCache.removeAllObjects()
         originalCache.removeAllObjects()
+        session.configuration.urlCache?.removeAllCachedResponses()
+        wanSession.configuration.urlCache?.removeAllCachedResponses()
+        diskQueue.async { [diskCacheDir] in
+            if let files = try? FileManager.default.contentsOfDirectory(at: diskCacheDir, includingPropertiesForKeys: nil) {
+                for url in files {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+    }
+
+    private static func sanitizeFilename(_ s: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        return String(s.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+    }
+
+    private func variantFor(settings: HubSettings, kind: String) -> String {
+        if kind == "preview" {
+            if settings.isHubExternalWAN && settings.wanQuality != .raw {
+                return settings.wanQuality.queryValue
+            }
+            return "raw"
+        }
+        return "v"
+    }
+
+    /// Candidate (kind, variant) keys that satisfy or exceed the requested quality without extra network traffic.
+    private func reusableCacheCandidates(settings: HubSettings, kind: String) -> [(String, String)] {
+        if kind == "original" {
+            return [("original", "v")]
+        }
+        if kind == "thumb" {
+            return [("thumb", "v")]
+        }
+        let reqVariant = variantFor(settings: settings, kind: "preview")
+        switch reqVariant {
+        case "eco":
+            return [("original", "v"), ("preview", "raw"), ("preview", "balanced"), ("preview", "fast"), ("preview", "eco")]
+        case "fast":
+            return [("original", "v"), ("preview", "raw"), ("preview", "balanced"), ("preview", "fast")]
+        case "balanced":
+            return [("original", "v"), ("preview", "raw"), ("preview", "balanced")]
+        default:
+            return [("original", "v"), ("preview", "raw")]
+        }
+    }
+
+    private func memCacheKey(kind: String, variant: String, assetId: String, buster: String) -> NSString {
+        "\(kind)|\(variant)|\(assetId)|\(buster)" as NSString
+    }
+
+    private func diskFileURL(kind: String, variant: String, assetId: String) -> URL {
+        let name = "\(kind)_\(variant)_\(Self.sanitizeFilename(assetId)).img"
+        return diskCacheDir.appendingPathComponent(name)
+    }
+
+    private func readDiskCache(kind: String, variant: String, assetId: String) -> Data? {
+        let url = diskFileURL(kind: kind, variant: variant, assetId: assetId)
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        // Touch mtime asynchronously for LRU tracking
+        diskQueue.async {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        }
+        return data
+    }
+
+    private func writeDiskCache(data: Data, kind: String, variant: String, assetId: String) {
+        // Persist thumbs and previews (skip giant raw originals to keep disk footprint lean)
+        guard kind == "thumb" || kind == "preview", !data.isEmpty, data.count <= 4 * 1024 * 1024 else { return }
+        let url = diskFileURL(kind: kind, variant: variant, assetId: assetId)
+        diskQueue.async { [weak self] in
+            try? data.write(to: url, options: .atomic)
+            guard let self = self else { return }
+            self.diskWriteCounter += 1
+            if self.diskWriteCounter >= 30 {
+                self.diskWriteCounter = 0
+                self.pruneDiskCacheIfNeeded()
+            }
+        }
+    }
+
+    private func pruneDiskCacheIfNeeded() {
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: diskCacheDir, includingPropertiesForKeys: keys) else { return }
+        var entries: [(URL, Int64, Date)] = []
+        var totalBytes: Int64 = 0
+        for f in files {
+            guard let vals = try? f.resourceValues(forKeys: Set(keys)),
+                  let sz = vals.fileSize else { continue }
+            let sz64 = Int64(sz)
+            totalBytes += sz64
+            entries.append((f, sz64, vals.contentModificationDate ?? .distantPast))
+        }
+        guard totalBytes > diskCacheMaxBytes else { return }
+        entries.sort { $0.2 < $1.2 } // Oldest first
+        for (url, sz, _) in entries {
+            try? FileManager.default.removeItem(at: url)
+            totalBytes -= sz
+            if totalBytes <= diskCacheTargetBytes { break }
+        }
     }
 
     func cachedImage(settings: HubSettings, assetId: String, kind: String) -> UIImage? {
         let buster = cacheBuster(for: assetId)
-        let cacheKey = "\(settings.normalizedBaseURL)|\(kind)|\(assetId)|\(buster)" as NSString
-        if kind == "original" {
-            return originalCache.object(forKey: cacheKey)
+        for (ckind, cvar) in reusableCacheCandidates(settings: settings, kind: kind) {
+            let key = memCacheKey(kind: ckind, variant: cvar, assetId: assetId, buster: buster)
+            if ckind == "original" {
+                if let img = originalCache.object(forKey: key) { return img }
+            } else {
+                if let img = imageCache.object(forKey: key) { return img }
+            }
         }
-        return imageCache.object(forKey: cacheKey)
+        return nil
     }
 
     private func makeRequest(settings: HubSettings, path: String, method: String = "GET", jsonBody: [String: Any]? = nil, accept: String = "application/json") throws -> URLRequest {
@@ -93,9 +289,10 @@ final class HubAPI {
 
     // MARK: - Random Assets
     func fetchRandom(settings: HubSettings) async throws -> [AssetItem] {
+        let sess = activeSession(for: settings)
         if settings.mode == .hubServer {
             let req = try makeRequest(settings: settings, path: "/api/random?count=\(settings.randomCount)")
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await performDataRequest(req, using: sess, priority: URLSessionTask.highPriority)
             try validateHTTP(resp, data)
             return try JSONDecoder().decode([AssetItem].self, from: data)
         } else {
@@ -105,30 +302,21 @@ final class HubAPI {
                 method: "POST",
                 jsonBody: ["size": settings.randomCount, "type": "IMAGE", "withExif": false]
             )
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await performDataRequest(req, using: sess, priority: URLSessionTask.highPriority)
             try validateHTTP(resp, data)
             return parseImmichAssetArray(data)
         }
     }
 
-    // MARK: - Image Fetching (Off-Main-Thread ImageIO Hardware Decode + Retry + Coalescing)
-    func fetchImage(settings: HubSettings, assetId: String, kind: String) async throws -> UIImage {
-        let buster = cacheBuster(for: assetId)
-        let keyStr = "\(settings.normalizedBaseURL)|\(kind)|\(assetId)|\(buster)"
-        let cacheKey = keyStr as NSString
-        if kind == "original" {
-            if let cached = originalCache.object(forKey: cacheKey) { return cached }
-        } else if let cached = imageCache.object(forKey: cacheKey) {
+    // MARK: - Image Fetching (Cross-Route Disk Cache + Cancellation-Aware Coalescing + Priority)
+    func fetchImage(settings: HubSettings, assetId: String, kind: String, highPriority: Bool = false) async throws -> UIImage {
+        // 1. Memory cache hit (including higher-quality cached tier promotion)
+        if let cached = cachedImage(settings: settings, assetId: assetId, kind: kind) {
             return cached
         }
 
-        // Coalesce identical concurrent requests (e.g. grid + viewer + prefetcher)
-        inFlightLock.lock()
-        if let existing = inFlight[keyStr] {
-            inFlightLock.unlock()
-            return try await existing.value
-        }
-
+        let buster = cacheBuster(for: assetId)
+        let variant = variantFor(settings: settings, kind: kind)
         let maxPixelSize: Int
         switch kind {
         case "thumb": maxPixelSize = 600
@@ -136,51 +324,113 @@ final class HubAPI {
         default: maxPixelSize = 3840 // 4K Ultra-HD viewing cap: 3x Retina sharp on iPhone 14 Plus without 200MB RAM spikes!
         }
 
-        let task = Task<UIImage, Error> {
-            defer {
-                self.inFlightLock.lock()
-                self.inFlight.removeValue(forKey: keyStr)
-                self.inFlightLock.unlock()
-            }
-            var lastErr: Error = HubAPIError.invalidImage
-            for attempt in 0..<2 {
-                let (data, _) = try await self.fetchImageData(settings: settings, assetId: assetId, kind: kind)
-                if let img = await Self.decodeImageOffThread(data: data, maxPixelSize: maxPixelSize) {
+        // 2. Persistent cross-route disk cache hit (0 bytes network traffic, works across LAN <-> WAN & restarts!)
+        if buster.isEmpty && (kind == "thumb" || kind == "preview") {
+            let candidates = reusableCacheCandidates(settings: settings, kind: kind)
+            for (ckind, cvar) in candidates where ckind == "thumb" || ckind == "preview" {
+                if let diskData = readDiskCache(kind: ckind, variant: cvar, assetId: assetId),
+                   let img = await Self.decodeImageOffThread(data: diskData, maxPixelSize: maxPixelSize) {
                     let cost = Int(img.size.width * img.scale * img.size.height * img.scale * 4)
-                    if kind == "original" {
-                        self.originalCache.setObject(img, forKey: cacheKey, cost: cost)
-                    } else {
-                        self.imageCache.setObject(img, forKey: cacheKey, cost: cost)
-                    }
+                    let key = memCacheKey(kind: ckind, variant: cvar, assetId: assetId, buster: buster)
+                    imageCache.setObject(img, forKey: key, cost: cost)
                     return img
                 }
-                lastErr = HubAPIError.invalidImage
-                if attempt == 0 && !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                }
             }
-            throw lastErr
         }
 
-        inFlight[keyStr] = task
+        // 3. Cancellation-aware coalescing: if all waiters cancel (fast scroll/swipe), cancel the network download immediately!
+        let keyStr = "\(kind)|\(variant)|\(assetId)|\(buster)"
+        let cacheKey = keyStr as NSString
+        let reqPriority: Float = highPriority ? 0.92 : (kind == "thumb" ? 0.45 : 0.75)
+
+        inFlightLock.lock()
+        let entry: InFlightEntry
+        if let existing = inFlight[keyStr] {
+            existing.waiters += 1
+            entry = existing
+        } else {
+            let task = Task<UIImage, Error> {
+                defer {
+                    self.inFlightLock.lock()
+                    self.inFlight.removeValue(forKey: keyStr)
+                    self.inFlightLock.unlock()
+                }
+                var lastErr: Error = HubAPIError.invalidImage
+                for attempt in 0..<2 {
+                    if Task.isCancelled { throw CancellationError() }
+                    let (data, _) = try await self.fetchImageData(settings: settings, assetId: assetId, kind: kind, priority: reqPriority)
+                    if Task.isCancelled { throw CancellationError() }
+                    if let img = await Self.decodeImageOffThread(data: data, maxPixelSize: maxPixelSize) {
+                        let cost = Int(img.size.width * img.scale * img.size.height * img.scale * 4)
+                        if kind == "original" {
+                            self.originalCache.setObject(img, forKey: cacheKey, cost: cost)
+                        } else {
+                            self.imageCache.setObject(img, forKey: cacheKey, cost: cost)
+                            self.writeDiskCache(data: data, kind: kind, variant: variant, assetId: assetId)
+                        }
+                        return img
+                    }
+                    lastErr = HubAPIError.invalidImage
+                    if attempt == 0 && !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                    }
+                }
+                throw lastErr
+            }
+            let created = InFlightEntry(task: task)
+            created.waiters = 1
+            inFlight[keyStr] = created
+            entry = created
+        }
         inFlightLock.unlock()
-        return try await task.value
+
+        final class ReleaseOnce: @unchecked Sendable {
+            let lock = NSLock()
+            var released = false
+        }
+        let releaseGuard = ReleaseOnce()
+        let releaseWaiter: @Sendable () -> Void = {
+            releaseGuard.lock.lock()
+            let shouldRelease = !releaseGuard.released
+            releaseGuard.released = true
+            releaseGuard.lock.unlock()
+            guard shouldRelease else { return }
+
+            self.inFlightLock.lock()
+            entry.waiters -= 1
+            let shouldCancel = entry.waiters <= 0
+            if shouldCancel && self.inFlight[keyStr] === entry {
+                self.inFlight.removeValue(forKey: keyStr)
+            }
+            self.inFlightLock.unlock()
+            if shouldCancel {
+                entry.task.cancel()
+            }
+        }
+
+        return try await withTaskCancellationHandler {
+            defer { releaseWaiter() }
+            return try await entry.task.value
+        } onCancel: {
+            releaseWaiter()
+        }
     }
 
     /// Fetches full unscaled original image (for lossless Crop/Edit) decoded off the main thread.
     func fetchRawOriginalImage(settings: HubSettings, assetId: String) async throws -> UIImage {
-        let (data, _) = try await fetchImageData(settings: settings, assetId: assetId, kind: "original")
+        let (data, _) = try await fetchImageData(settings: settings, assetId: assetId, kind: "original", priority: URLSessionTask.highPriority)
         guard let img = await Self.decodeImageOffThread(data: data, maxPixelSize: 0) else {
             throw HubAPIError.invalidImage
         }
         return img
     }
 
-    /// Silently warms cache for adjacent slides in the background.
+    /// Silently warms cache for adjacent slides in the background (LAN ONLY — never called on WAN!).
     func prefetchImage(settings: HubSettings, assetId: String, kind: String) {
+        if settings.isExternalDataSaver { return }
         if cachedImage(settings: settings, assetId: assetId, kind: kind) != nil { return }
         Task.detached(priority: .utility) {
-            _ = try? await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: kind)
+            _ = try? await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: kind, highPriority: false)
         }
     }
 
@@ -209,17 +459,28 @@ final class HubAPI {
         }.value
     }
 
-    func fetchImageData(settings: HubSettings, assetId: String, kind: String) async throws -> (Data, String) {
+    func fetchImageData(settings: HubSettings, assetId: String, kind: String, priority: Float = URLSessionTask.defaultPriority) async throws -> (Data, String) {
         let buster = cacheBuster(for: assetId)
         let q = buster.isEmpty ? "" : (kind == "thumb" || kind == "preview" ? "&t=\(buster)" : "?t=\(buster)")
 
         let path: String
         if settings.mode == .hubServer {
-            let bq = buster.isEmpty ? "" : "?t=\(buster)"
+            var qParts: [String] = []
+            if settings.isHubExternalWAN {
+                if kind == "thumb" {
+                    qParts.append("wan=1")
+                } else if kind == "preview" && settings.wanQuality != .raw {
+                    qParts.append("wan=\(settings.wanQuality.queryValue)")
+                }
+            }
+            if !buster.isEmpty {
+                qParts.append("t=\(buster)")
+            }
+            let qs = qParts.isEmpty ? "" : "?" + qParts.joined(separator: "&")
             switch kind {
-            case "thumb": path = "/api/thumb/\(assetId)\(bq)"
-            case "preview": path = "/api/preview/\(assetId)\(bq)"
-            default: path = "/api/original/\(assetId)\(bq)"
+            case "thumb": path = "/api/thumb/\(assetId)\(qs)"
+            case "preview": path = "/api/preview/\(assetId)\(qs)"
+            default: path = "/api/original/\(assetId)\(qs)"
             }
         } else {
             switch kind {
@@ -229,13 +490,14 @@ final class HubAPI {
             }
         }
 
-        let maxAttempts = 3
+        let sess = activeSession(for: settings)
+        let maxAttempts = settings.isExternalDataSaver ? 2 : 3
         var lastError: Error = HubAPIError.invalidImage
         for attempt in 0..<maxAttempts {
             if Task.isCancelled { throw CancellationError() }
             do {
                 let req = try makeRequest(settings: settings, path: path, accept: "image/*,*/*")
-                let (data, resp) = try await session.data(for: req)
+                let (data, resp) = try await performDataRequest(req, using: sess, priority: priority)
                 try validateHTTP(resp, data)
                 if data.isEmpty {
                     throw HubAPIError.invalidImage
@@ -390,8 +652,9 @@ final class HubAPI {
     // MARK: - Recently Deleted / Trash (Sorted by deletion time descending, newest first)
     func fetchTrash(settings: HubSettings, page: Int = 1, size: Int = 100) async throws -> TrashResponse {
         if settings.mode == .hubServer {
-            let req = try makeRequest(settings: settings, path: "/api/trash?page=\(page)&size=\(size)")
-            let (data, resp) = try await session.data(for: req)
+            let extra = (page == 1 && size == 1) ? "&count_only=1" : ""
+            let req = try makeRequest(settings: settings, path: "/api/trash?page=\(page)&size=\(size)\(extra)")
+            let (data, resp) = try await activeSession(for: settings).data(for: req)
             try validateHTTP(resp, data)
             return try JSONDecoder().decode(TrashResponse.self, from: data)
         } else {

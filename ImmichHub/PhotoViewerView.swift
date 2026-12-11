@@ -44,7 +44,7 @@ struct PhotoViewerView: View {
     }
 
     private var isExternalDataSaver: Bool {
-        settings.mode == .hubServer && settings.activeRoute == .external
+        settings.isExternalDataSaver
     }
 
     private var hasRecognizedText: Bool {
@@ -166,7 +166,7 @@ struct PhotoViewerView: View {
                 }
             }
         }
-        .task(id: "\(currentAsset?.id ?? "")-\(isExternalDataSaver)-\(reloadNonce)") {
+        .task(id: "\(currentAsset?.id ?? "")-\(isExternalDataSaver)-\(settings.wanQualityRaw)-\(reloadNonce)") {
             recognizedText = ""
             highlightLiveText = false
             loadFailed = false
@@ -265,13 +265,20 @@ struct PhotoViewerView: View {
                             .tint(.white)
                             .scaleEffect(0.62)
                     } else {
-                        Text("高清省流")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.24), in: Capsule())
-                            .fixedSize()
+                        Button {
+                            Haptics.light()
+                            Task { await forceLoadOriginalOnExternal() }
+                        } label: {
+                            Text(settings.isHubExternalWAN ? settings.wanQuality.shortBadge : "省流")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.24), in: Capsule())
+                                .contentShape(Capsule())
+                                .fixedSize()
+                        }
+                        .buttonStyle(.plain)
                     }
                 } else if isLoadingOriginal {
                     ProgressView()
@@ -393,14 +400,15 @@ struct PhotoViewerView: View {
 
                 Button {
                     if isExternalDataSaver && !isShowingOriginal {
-                        showToast("外网高清省流：浏览使用 1440p 预览图 (~180KB)，编辑/下载/分享仍用原图")
+                        let desc = settings.isHubExternalWAN ? settings.wanQuality.title : "1440p 预览"
+                        showToast("外网极速省流：\(desc)，轻点顶部蓝标可按需加载原图")
                     } else if let img = loadedImage {
                         let w = Int(img.size.width * img.scale)
                         let h = Int(img.size.height * img.scale)
                         showToast("当前已加载无损原图 · \(w) × \(h)")
                     }
                 } label: {
-                    Label(isExternalDataSaver && !isShowingOriginal ? "外网高清省流 (1440p 预览)" : "当前：无损原图", systemImage: isExternalDataSaver && !isShowingOriginal ? "leaf" : "sparkles")
+                    Label(isExternalDataSaver && !isShowingOriginal ? "外网模式：\(settings.isHubExternalWAN ? settings.wanQuality.title : "预览省流")" : "当前：无损原图", systemImage: isExternalDataSaver && !isShowingOriginal ? "leaf" : "sparkles")
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -520,21 +528,20 @@ struct PhotoViewerView: View {
         }
     }
 
-    // MARK: - Progressive Zero-Stutter Image Loading (LAN 2-Stage + Neighbor Prefetch)
+    // MARK: - Progressive Zero-Stutter Image Loading (LAN 2-Stage + Neighbor Prefetch; Zero-Waste WAN)
     private func prefetchNeighbors() {
-        let targetKind = isExternalDataSaver ? "preview" : "original"
+        // Strictly NEVER prefetch on WAN: zero wasted data usage & 100% bandwidth reserved for current photo!
+        guard !isExternalDataSaver else { return }
         let nextIdx = currentIndex + 1
         if nextIdx < items.count {
             let nextId = items[nextIdx].id
-            if !isExternalDataSaver {
-                HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: "preview")
-            }
-            HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: targetKind)
+            HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: "preview")
+            HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: "original")
         }
         let prevIdx = currentIndex - 1
         if prevIdx >= 0 {
             let prevId = items[prevIdx].id
-            HubAPI.shared.prefetchImage(settings: settings, assetId: prevId, kind: targetKind)
+            HubAPI.shared.prefetchImage(settings: settings, assetId: prevId, kind: "original")
         }
     }
 
@@ -542,15 +549,16 @@ struct PhotoViewerView: View {
         guard let asset = currentAsset else { return }
         visualRotation = 0
 
-        // Always feed tiny cached thumb into ambient blur layer so GPU never blurs a 20MB original!
+        // Feed tiny cached thumb into ambient blur layer so GPU never blurs a 20MB original.
+        // On WAN, avoid making an extra network request just for ambient blur!
         let cachedThumb = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "thumb")
         if let t = cachedThumb {
             await MainActor.run { ambientImage = t }
-        } else {
+        } else if !isExternalDataSaver {
             let s = settings
             let aid = asset.id
             Task.detached(priority: .utility) {
-                if let t = try? await HubAPI.shared.fetchImage(settings: s, assetId: aid, kind: "thumb") {
+                if let t = try? await HubAPI.shared.fetchImage(settings: s, assetId: aid, kind: "thumb", highPriority: false) {
                     await MainActor.run {
                         if self.currentAsset?.id == aid {
                             self.ambientImage = t
@@ -558,17 +566,19 @@ struct PhotoViewerView: View {
                     }
                 }
             }
+        } else {
+            await MainActor.run { ambientImage = nil }
         }
 
         if isExternalDataSaver {
             if let cachedPreview = HubAPI.shared.cachedImage(settings: settings, assetId: asset.id, kind: "preview") {
                 await MainActor.run {
                     loadedImage = cachedPreview
+                    if ambientImage == nil { ambientImage = cachedPreview }
                     isShowingOriginal = false
                     isLoadingOriginal = false
                     loadFailed = false
                 }
-                prefetchNeighbors()
                 return
             }
             await MainActor.run {
@@ -578,14 +588,14 @@ struct PhotoViewerView: View {
                 loadFailed = false
             }
             do {
-                let preview = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview")
+                let preview = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview", highPriority: true)
                 if !Task.isCancelled {
                     await MainActor.run {
                         loadedImage = preview
+                        if ambientImage == nil { ambientImage = preview }
                         isLoadingOriginal = false
                         loadFailed = false
                     }
-                    prefetchNeighbors()
                 }
             } catch {
                 if !Task.isCancelled {
@@ -621,7 +631,7 @@ struct PhotoViewerView: View {
 
         // Start lightweight 1440p preview in parallel if not yet cached so 20MB+ photos become sharp in ~20ms!
         let previewTask: Task<Void, Never>? = (cachedPreview == nil) ? Task {
-            if let prev = try? await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview"),
+            if let prev = try? await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview", highPriority: true),
                !Task.isCancelled {
                 await MainActor.run {
                     if self.currentAsset?.id == asset.id && !self.isShowingOriginal {
@@ -632,7 +642,7 @@ struct PhotoViewerView: View {
         } : nil
 
         do {
-            let orig = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original")
+            let orig = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original", highPriority: true)
             previewTask?.cancel()
             if !Task.isCancelled {
                 await MainActor.run {
@@ -646,7 +656,7 @@ struct PhotoViewerView: View {
         } catch {
             previewTask?.cancel()
             if Task.isCancelled { return }
-            if let preview = try? await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview"), !Task.isCancelled {
+            if let preview = try? await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview", highPriority: true), !Task.isCancelled {
                 await MainActor.run {
                     loadedImage = preview
                     isShowingOriginal = false
@@ -674,7 +684,7 @@ struct PhotoViewerView: View {
             showToast("正在加载无损原图…")
         }
         do {
-            let orig = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original")
+            let orig = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original", highPriority: true)
             if !Task.isCancelled {
                 await MainActor.run {
                     loadedImage = orig
