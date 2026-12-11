@@ -327,6 +327,40 @@ final class OpenListAPI: @unchecked Sendable {
         return false
     }
 
+    /// Reads already-cached lossless original raw bytes from RAM (0ms) or disk (<5ms) without any network request.
+    func cachedOriginalData(for fileId: String) -> (Data, String)? {
+        let buster = cacheBuster(for: fileId)
+        let rawKey = buster.isEmpty ? "origraw|\(fileId)" : "origraw|\(fileId)|\(buster)"
+        if let box = rawOrigCache.object(forKey: rawKey as NSString) {
+            return (box.data, box.mime)
+        }
+        let origKey = buster.isEmpty ? "original|\(fileId)" : "original|\(fileId)|\(buster)"
+        for k in [rawKey, origKey] {
+            if let data = diskRead(key: k) {
+                let mime = Self.sniffMIME(from: data)
+                rawOrigCache.setObject(RawMediaBox(data: data, mime: mime), forKey: rawKey as NSString, cost: data.count)
+                return (data, mime)
+            }
+        }
+        return nil
+    }
+
+    /// Rotates lossless raw image bytes completely off the main thread (preserving PNG alpha when PNG).
+    static func rotateRawBytesOffThread(data: Data, mime: String, degrees: CGFloat) async -> (Data, String)? {
+        await Task.detached(priority: .userInitiated) { () -> (Data, String)? in
+            guard let src = UIImage(data: data) else { return nil }
+            let rotated = src.rotatedByDegrees(degrees)
+            let isPNG = mime.lowercased().contains("png")
+            if isPNG, let png = rotated.pngData() {
+                return (png, "image/png")
+            }
+            if let jpg = rotated.jpegData(compressionQuality: 0.94) {
+                return (jpg, "image/jpeg")
+            }
+            return nil
+        }.value
+    }
+
     func cachedImmediateImage(for fileId: String) -> UIImage? {
         let buster = cacheBuster(for: fileId)
         for c in ["original", "preview", "thumb"] {

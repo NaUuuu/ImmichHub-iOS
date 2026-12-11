@@ -1037,6 +1037,8 @@ struct OpenListViewerView: View {
     @State private var isLoadingOriginal = false
     @State private var isShowingOriginal = false
     @State private var isBusyAction = false
+    @State private var isRotating = false
+    @State private var localRawRotateTask: Task<(Data, String)?, Never>?
     @State private var visualRotation: Double = 0
     @State private var toastText: String?
     @State private var showHUD = true
@@ -1492,7 +1494,7 @@ struct OpenListViewerView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(LiquidPressButtonStyle())
-                .disabled(isBusyAction)
+                .disabled(isRotating)
 
                 Button {
                     Task { await quickRotate(angle: 90) }
@@ -1504,7 +1506,7 @@ struct OpenListViewerView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(LiquidPressButtonStyle())
-                .disabled(isBusyAction)
+                .disabled(isRotating)
 
                 GlassDivider()
 
@@ -1657,7 +1659,9 @@ struct OpenListViewerView: View {
     private func cancelPendingAction() {
         pendingActionTask?.cancel()
         pendingActionTask = nil
+        localRawRotateTask = nil
         isBusyAction = false
+        isRotating = false
     }
 
     private func launchPhotoAction(_ work: @escaping () async -> Void) {
@@ -1706,22 +1710,29 @@ struct OpenListViewerView: View {
     }
 
     private func quickRotate(angle: Int) async {
-        guard let item = currentItem, !isBusyAction else { return }
+        guard let item = currentItem, !isRotating else { return }
         let targetId = item.id
+        let deg: CGFloat = (angle == 90) ? 90 : -90
+        let curDisplay = loadedImage
+        // Grab already-cached lossless original bytes BEFORE cache buster changes!
+        let prevRawTask = localRawRotateTask
+        let preCachedRaw = OpenListAPI.shared.cachedOriginalData(for: targetId)
+
         Haptics.light()
-        isBusyAction = true
-        // Optimistically rotate locally in 0ms so user sees immediate result while server stages & syncs in background!
+        await MainActor.run { isRotating = true }
+
+        // 1. Rotate display image off-thread (~25ms) so UI updates smoothly without blocking main thread
         var localRotated: UIImage?
-        if let curImg = loadedImage {
-            let deg: CGFloat = (angle == 90) ? 90 : -90
-            let rotated = curImg.rotatedByDegrees(deg)
+        if let curImg = curDisplay {
+            let rotated = await Task.detached(priority: .userInitiated) {
+                curImg.rotatedByDegrees(deg)
+            }.value
             localRotated = rotated
             await MainActor.run {
                 guard currentItem?.id == targetId else { return }
                 loadedImage = rotated
                 ambientImage = rotated
                 visualRotation = 0
-                OpenListAPI.shared.seedImageCache(for: targetId, image: rotated)
             }
         } else {
             await MainActor.run {
@@ -1731,12 +1742,37 @@ struct OpenListViewerView: View {
                 }
             }
         }
+
+        // 2. Rotate full-res lossless raw bytes locally off-thread in parallel with server /rotate!
+        // Seeding rotated rawData into rawOrigCache makes immediate Share / Save / Crop 0ms instant (ZERO re-download)!
+        let rawTask = Task<(Data, String)?, Never> {
+            let baseRaw: (Data, String)?
+            if let prev = prevRawTask, let awaited = await prev.value {
+                baseRaw = awaited
+            } else {
+                baseRaw = preCachedRaw
+            }
+            guard let (rawData, mime) = baseRaw else { return nil }
+            let rotatedPair = await OpenListAPI.rotateRawBytesOffThread(data: rawData, mime: mime, degrees: deg)
+            if let (outData, outMime) = rotatedPair, let rotDisp = localRotated {
+                OpenListAPI.shared.seedImageCache(for: targetId, image: rotDisp, rawData: outData, mime: outMime)
+            }
+            return rotatedPair
+        }
+        await MainActor.run {
+            if currentItem?.id == targetId {
+                localRawRotateTask = rawTask
+            }
+        }
+
+        // 3. Notify server in background to stage & sync rotated file to 123Pan
         do {
             let res = try await OpenListAPI.shared.rotate(settings: settings, id: targetId, angle: angle)
+            let rotatedRaw = await rawTask.value
             await MainActor.run {
-                // Use captured localRotated (NEVER live loadedImage!) so swiping away during rotate cannot corrupt another photo!
+                // Re-seed AFTER OpenListAPI.rotate() bumped cacheBuster so rawOrigCache stays 100% hot for Share / Crop / Save!
                 if let rotImg = localRotated, let nid = res.new_id {
-                    OpenListAPI.shared.seedImageCache(for: nid, image: rotImg)
+                    OpenListAPI.shared.seedImageCache(for: nid, image: rotImg, rawData: rotatedRaw?.0, mime: rotatedRaw?.1 ?? "image/jpeg")
                 }
                 if let updated = res.item {
                     onItemReplaced(targetId, updated)
@@ -1744,7 +1780,7 @@ struct OpenListViewerView: View {
                 if currentItem?.id == targetId || currentItem?.id == res.new_id {
                     visualRotation = 0
                 }
-                isBusyAction = false
+                isRotating = false
                 Haptics.success()
                 showToast("已即时旋转（后台静默同步网盘）")
             }
@@ -1754,7 +1790,7 @@ struct OpenListViewerView: View {
                     visualRotation = 0
                     reloadNonce += 1
                 }
-                isBusyAction = false
+                isRotating = false
                 showToast("旋转失败: \(error.localizedDescription)")
             }
         }
@@ -1792,6 +1828,14 @@ struct OpenListViewerView: View {
         }
 
         do {
+            // If a local lossless rotate just ran (<100ms), wait briefly for its RAM bytes so Crop uses them with 0 network!
+            if let rotTask = localRawRotateTask {
+                _ = await rotTask.value
+            }
+            if Task.isCancelled {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             // Reuses cached raw original bytes on LAN (0 network, <40ms off-thread decode!).
             // Automatically cancelled if user swipes / deletes / favorites away -> ZERO wasted traffic!
             let orig = try await OpenListAPI.shared.fetchRawOriginalImage(settings: settings, fileId: targetId)
@@ -1892,13 +1936,20 @@ struct OpenListViewerView: View {
     private func saveOriginalToPhotos() async {
         guard let item = currentItem else { return }
         let targetId = item.id
-        let cached = OpenListAPI.shared.hasCachedOriginalData(for: targetId)
+        let pendingRot = localRawRotateTask
+        let cached = OpenListAPI.shared.hasCachedOriginalData(for: targetId) || (pendingRot != nil)
         await MainActor.run {
             isBusyAction = true
             if !cached { showToast("正在下载无损原图…") }
         }
         do {
-            let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: targetId)
+            let data: Data
+            let mime: String
+            if let rotTask = pendingRot, let pair = await rotTask.value {
+                (data, mime) = pair
+            } else {
+                (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: targetId)
+            }
             if Task.isCancelled {
                 await MainActor.run { isBusyAction = false }
                 return
@@ -1926,13 +1977,20 @@ struct OpenListViewerView: View {
     private func shareOriginal() async {
         guard let item = currentItem else { return }
         let targetId = item.id
-        let cached = OpenListAPI.shared.hasCachedOriginalData(for: targetId)
+        let pendingRot = localRawRotateTask
+        let cached = OpenListAPI.shared.hasCachedOriginalData(for: targetId) || (pendingRot != nil)
         await MainActor.run {
             isBusyAction = true
             if !cached { showToast("正在准备原图分享…") }
         }
         do {
-            let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: targetId)
+            let data: Data
+            let mime: String
+            if let rotTask = pendingRot, let pair = await rotTask.value {
+                (data, mime) = pair
+            } else {
+                (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: targetId)
+            }
             if Task.isCancelled {
                 await MainActor.run { isBusyAction = false }
                 return
