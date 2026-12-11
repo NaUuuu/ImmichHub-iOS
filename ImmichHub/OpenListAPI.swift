@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import ImageIO
 
 final class OpenListAPI: @unchecked Sendable {
     static let shared = OpenListAPI()
@@ -10,10 +11,20 @@ final class OpenListAPI: @unchecked Sendable {
         init(task: Task<UIImage, Error>) { self.task = task }
     }
 
+    private final class RawMediaBox: NSObject {
+        let data: Data
+        let mime: String
+        init(data: Data, mime: String) {
+            self.data = data
+            self.mime = mime
+        }
+    }
+
     private let lanSession: URLSession
     private let vpsSession: URLSession
     private let imageCache = NSCache<NSString, UIImage>()
     private let originalCache = NSCache<NSString, UIImage>()
+    private let rawOrigCache = NSCache<NSString, RawMediaBox>()
     private var cacheBusters: [String: String] = [:]
     private let busterLock = NSLock()
     private var inFlight: [String: InFlightEntry] = [:]
@@ -44,6 +55,8 @@ final class OpenListAPI: @unchecked Sendable {
         imageCache.totalCostLimit = 56 * 1024 * 1024
         originalCache.countLimit = 8
         originalCache.totalCostLimit = 96 * 1024 * 1024
+        rawOrigCache.countLimit = 4
+        rawOrigCache.totalCostLimit = 48 * 1024 * 1024
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -150,21 +163,25 @@ final class OpenListAPI: @unchecked Sendable {
 
     func bumpCacheBuster(for id: String) {
         busterLock.lock()
+        let oldBuster = cacheBusters[id] ?? ""
         cacheBusters[id] = String(Int(Date().timeIntervalSince1970 * 1000))
         busterLock.unlock()
-        for mode in ["thumb", "preview", "original"] {
-            let key = "\(mode)|\(id)"
-            imageCache.removeObject(forKey: key as NSString)
-            originalCache.removeObject(forKey: key as NSString)
-            diskQueue.async { [diskCacheDir] in
-                try? FileManager.default.removeItem(at: diskCacheDir.appendingPathComponent(Self.safeFileName(key)))
+        for mode in ["thumb", "preview", "original", "origraw"] {
+            let keys = oldBuster.isEmpty ? ["\(mode)|\(id)"] : ["\(mode)|\(id)", "\(mode)|\(id)|\(oldBuster)"]
+            for key in keys {
+                imageCache.removeObject(forKey: key as NSString)
+                originalCache.removeObject(forKey: key as NSString)
+                rawOrigCache.removeObject(forKey: key as NSString)
+                diskQueue.async { [diskCacheDir] in
+                    try? FileManager.default.removeItem(at: diskCacheDir.appendingPathComponent(Self.safeFileName(key)))
+                }
             }
         }
     }
 
-    /// Immediately seeds memory cache with a locally edited UIImage so switching back to the viewer/grid
-    /// shows the cropped/rotated result in 0ms without flashing or re-downloading!
-    func seedImageCache(for id: String, image: UIImage) {
+    /// Immediately seeds memory & raw-data cache with a locally edited UIImage so switching back to the viewer/grid
+    /// OR immediately tapping Share / Crop shows & uses the edited result in 0ms without re-downloading!
+    func seedImageCache(for id: String, image: UIImage, rawData: Data? = nil, mime: String = "image/jpeg") {
         let buster = String(Int(Date().timeIntervalSince1970 * 1000))
         busterLock.lock()
         cacheBusters[id] = buster
@@ -177,11 +194,18 @@ final class OpenListAPI: @unchecked Sendable {
             cache.setObject(image, forKey: key as NSString, cost: cost)
             cache.setObject(image, forKey: plainKey as NSString, cost: cost)
         }
+        if let raw = rawData, !raw.isEmpty {
+            let rawKey = "origraw|\(id)|\(buster)"
+            let box = RawMediaBox(data: raw, mime: mime)
+            rawOrigCache.setObject(box, forKey: rawKey as NSString, cost: raw.count)
+            diskWrite(key: rawKey, data: raw)
+        }
     }
 
     func clearCache() {
         imageCache.removeAllObjects()
         originalCache.removeAllObjects()
+        rawOrigCache.removeAllObjects()
         diskQueue.async { [diskCacheDir] in
             if let files = try? FileManager.default.contentsOfDirectory(at: diskCacheDir, includingPropertiesForKeys: nil) {
                 for f in files { try? FileManager.default.removeItem(at: f) }
@@ -203,7 +227,7 @@ final class OpenListAPI: @unchecked Sendable {
     }
 
     private func diskWrite(key: String, data: Data) {
-        guard !data.isEmpty, data.count <= 20 * 1024 * 1024 else { return }
+        guard !data.isEmpty, data.count <= 32 * 1024 * 1024 else { return }
         let url = diskCacheDir.appendingPathComponent(Self.safeFileName(key))
         diskQueue.async { [weak self] in
             guard let self else { return }
@@ -235,6 +259,74 @@ final class OpenListAPI: @unchecked Sendable {
         }
     }
 
+    private static func sniffMIME(from data: Data, fallback: String = "image/jpeg") -> String {
+        guard data.count >= 12 else { return fallback }
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return "image/png" }
+        if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return "image/jpeg" }
+        if b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 { return "image/gif" }
+        if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+           b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return "image/webp" }
+        return fallback
+    }
+
+    private static func decodeImageOffThread(data: Data, maxPixelSize: Int) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+                if maxPixelSize > 0,
+                   let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                   let pw = props[kCGImagePropertyPixelWidth] as? Int,
+                   let ph = props[kCGImagePropertyPixelHeight] as? Int,
+                   max(pw, ph) > maxPixelSize {
+                    let opts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceShouldCacheImmediately: true
+                    ]
+                    if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) {
+                        return UIImage(cgImage: cgThumb, scale: 1.0, orientation: .up)
+                    }
+                }
+            }
+            guard let raw = UIImage(data: data) else { return nil }
+            return raw.preparingForDisplay() ?? raw
+        }.value
+    }
+
+    func cachedOriginalImage(for fileId: String) -> UIImage? {
+        let buster = cacheBuster(for: fileId)
+        let key = buster.isEmpty ? "original|\(fileId)" : "original|\(fileId)|\(buster)"
+        return originalCache.object(forKey: key as NSString)
+    }
+
+    func cachedThumbOrPreviewImage(for fileId: String) -> UIImage? {
+        let buster = cacheBuster(for: fileId)
+        for c in ["preview", "thumb"] {
+            let key = buster.isEmpty ? "\(c)|\(fileId)" : "\(c)|\(fileId)|\(buster)"
+            if let hit = imageCache.object(forKey: key as NSString) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    func hasCachedOriginalData(for fileId: String) -> Bool {
+        let buster = cacheBuster(for: fileId)
+        let rawKey = buster.isEmpty ? "origraw|\(fileId)" : "origraw|\(fileId)|\(buster)"
+        if rawOrigCache.object(forKey: rawKey as NSString) != nil {
+            return true
+        }
+        let origKey = buster.isEmpty ? "original|\(fileId)" : "original|\(fileId)|\(buster)"
+        for k in [rawKey, origKey] {
+            let u = diskCacheDir.appendingPathComponent(Self.safeFileName(k))
+            if FileManager.default.fileExists(atPath: u.path) {
+                return true
+            }
+        }
+        return false
+    }
+
     func cachedImmediateImage(for fileId: String) -> UIImage? {
         let buster = cacheBuster(for: fileId)
         for c in ["original", "preview", "thumb"] {
@@ -247,7 +339,7 @@ final class OpenListAPI: @unchecked Sendable {
         return nil
     }
 
-    private func cachedUIImage(for fileId: String, mode: String, buster: String) -> UIImage? {
+    private func cachedUIImageMemory(for fileId: String, mode: String, buster: String) -> UIImage? {
         let candidates: [String]
         switch mode {
         case "thumb": candidates = ["thumb", "preview", "original"]
@@ -261,24 +353,54 @@ final class OpenListAPI: @unchecked Sendable {
                 return hit
             }
         }
+        return nil
+    }
+
+    private func cachedUIImageFromDisk(for fileId: String, mode: String, buster: String, maxPixelSize: Int) async -> UIImage? {
+        let candidates: [String]
+        switch mode {
+        case "thumb": candidates = ["thumb", "preview", "original"]
+        case "preview": candidates = ["preview", "original"]
+        default: candidates = ["original", "origraw"]
+        }
         for c in candidates {
             let key = buster.isEmpty ? "\(c)|\(fileId)" : "\(c)|\(fileId)|\(buster)"
-            if let raw = diskRead(key: key), let img = UIImage(data: raw) {
+            if let raw = diskRead(key: key),
+               let img = await Self.decodeImageOffThread(data: raw, maxPixelSize: maxPixelSize) {
                 let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
-                let cache = (c == "original") ? originalCache : imageCache
-                cache.setObject(img, forKey: key as NSString, cost: max(1, cost))
+                let isOrig = (c == "original" || c == "origraw")
+                let cache = isOrig ? originalCache : imageCache
+                let storeKey = isOrig
+                    ? (buster.isEmpty ? "original|\(fileId)" : "original|\(fileId)|\(buster)")
+                    : key
+                cache.setObject(img, forKey: storeKey as NSString, cost: max(1, cost))
+                if isOrig {
+                    let rawKey = buster.isEmpty ? "origraw|\(fileId)" : "origraw|\(fileId)|\(buster)"
+                    rawOrigCache.setObject(RawMediaBox(data: raw, mime: Self.sniffMIME(from: raw)), forKey: rawKey as NSString, cost: raw.count)
+                }
                 return img
             }
         }
         return nil
     }
 
-    // MARK: - Media Fetch (Coalesced, Cancellable, Priority-Aware)
+    // MARK: - Media Fetch (Coalesced, Cancellable, Priority-Aware, Off-Thread Decoded)
 
     func fetchImage(settings: HubSettings, fileId: String, mode: String, highPriority: Bool = false) async throws -> UIImage {
         let buster = cacheBuster(for: fileId)
-        if let hit = cachedUIImage(for: fileId, mode: mode, buster: buster) {
+        if let hit = cachedUIImageMemory(for: fileId, mode: mode, buster: buster) {
             return hit
+        }
+
+        let maxPixelSize: Int
+        switch mode {
+        case "thumb": maxPixelSize = 600
+        case "preview": maxPixelSize = 2048
+        default: maxPixelSize = 3840
+        }
+
+        if let diskHit = await cachedUIImageFromDisk(for: fileId, mode: mode, buster: buster, maxPixelSize: maxPixelSize) {
+            return diskHit
         }
 
         let key = buster.isEmpty ? "\(mode)|\(fileId)" : "\(mode)|\(fileId)|\(buster)"
@@ -293,22 +415,45 @@ final class OpenListAPI: @unchecked Sendable {
             let t = Task<UIImage, Error> {
                 var path = "/api/openlist/media/\(fileId)?mode=\(mode)"
                 if !buster.isEmpty { path += "&t=\(buster)" }
-                let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: mode == "original" ? 120 : 65)
-                let (data, resp) = try await self.performDataRequest(req, using: sess, priority: priority)
-                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    throw HubAPIError.httpError(code, Self.extractDetail(from: data) ?? "图片加载失败")
+                var lastErr: Error = HubAPIError.invalidImage
+                for attempt in 0..<2 {
+                    if Task.isCancelled { throw CancellationError() }
+                    do {
+                        let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: mode == "original" ? 120 : 65)
+                        let (data, resp) = try await self.performDataRequest(req, using: sess, priority: priority)
+                        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                            let err = HubAPIError.httpError(code, Self.extractDetail(from: data) ?? "图片加载失败")
+                            if code >= 400 && code < 500 { throw err }
+                            throw err
+                        }
+                        if Task.isCancelled { throw CancellationError() }
+                        guard let img = await Self.decodeImageOffThread(data: data, maxPixelSize: maxPixelSize) else {
+                            throw HubAPIError.invalidImage
+                        }
+                        let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+                        let cache = (mode == "original") ? self.originalCache : self.imageCache
+                        cache.setObject(img, forKey: key as NSString, cost: max(1, cost))
+                        if mode == "original" {
+                            let mime = http.value(forHTTPHeaderField: "Content-Type") ?? Self.sniffMIME(from: data)
+                            let rawKey = buster.isEmpty ? "origraw|\(fileId)" : "origraw|\(fileId)|\(buster)"
+                            self.rawOrigCache.setObject(RawMediaBox(data: data, mime: mime), forKey: rawKey as NSString, cost: data.count)
+                            self.diskWrite(key: rawKey, data: data)
+                        } else {
+                            self.diskWrite(key: key, data: data)
+                        }
+                        return img
+                    } catch {
+                        lastErr = error
+                        if Task.isCancelled { throw error }
+                        if let urlErr = error as? URLError, urlErr.code == .cancelled { throw error }
+                        if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 { throw error }
+                        if attempt == 0 {
+                            try? await Task.sleep(nanoseconds: 300_000_000)
+                        }
+                    }
                 }
-                guard let img = UIImage(data: data) else {
-                    throw HubAPIError.invalidImage
-                }
-                let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
-                let cache = (mode == "original") ? self.originalCache : self.imageCache
-                cache.setObject(img, forKey: key as NSString, cost: max(1, cost))
-                if mode != "original" || data.count <= 16 * 1024 * 1024 {
-                    self.diskWrite(key: key, data: data)
-                }
-                return img
+                throw lastErr
             }
             let e = InFlightEntry(task: t)
             e.waiters = 1
@@ -346,15 +491,82 @@ final class OpenListAPI: @unchecked Sendable {
         }
     }
 
+    /// Returns lossless original raw bytes — checking RAM & disk caches first so Share / Save / Crop
+    /// NEVER trigger a duplicate download when the original was already loaded!
     func fetchOriginalData(settings: HubSettings, fileId: String) async throws -> (Data, String) {
-        let req = try makeRequest(settings: settings, path: "/api/openlist/media/\(fileId)?mode=original", method: "GET", timeout: 150)
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings), priority: URLSessionTask.highPriority)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            throw HubAPIError.httpError(code, Self.extractDetail(from: data) ?? "下载原图失败")
+        let buster = cacheBuster(for: fileId)
+        let rawKey = buster.isEmpty ? "origraw|\(fileId)" : "origraw|\(fileId)|\(buster)"
+
+        // 1. Instant 0ms RAM raw-bytes hit
+        if let box = rawOrigCache.object(forKey: rawKey as NSString) {
+            return (box.data, box.mime)
         }
-        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
-        return (data, mime)
+
+        // 2. Instant <5ms local disk cache hit
+        let origKey = buster.isEmpty ? "original|\(fileId)" : "original|\(fileId)|\(buster)"
+        for k in [rawKey, origKey] {
+            if let cached = diskRead(key: k) {
+                let mime = Self.sniffMIME(from: cached)
+                rawOrigCache.setObject(RawMediaBox(data: cached, mime: mime), forKey: rawKey as NSString, cost: cached.count)
+                return (cached, mime)
+            }
+        }
+
+        // 3. If an original download is already in-flight (e.g. Viewer is currently fetching it), wait for it first!
+        let existingTask: Task<UIImage, Error>? = inFlightLock.withLock {
+            inFlight[origKey]?.task
+        }
+        if let t = existingTask {
+            _ = try? await t.value
+            if let box = rawOrigCache.object(forKey: rawKey as NSString) {
+                return (box.data, box.mime)
+            }
+            if let cached = diskRead(key: rawKey) {
+                let mime = Self.sniffMIME(from: cached)
+                return (cached, mime)
+            }
+        }
+
+        // 4. Network fetch with 1 automatic retry + cache storage
+        var path = "/api/openlist/media/\(fileId)?mode=original"
+        if !buster.isEmpty { path += "&t=\(buster)" }
+        var lastErr: Error = HubAPIError.invalidImage
+        for attempt in 0..<2 {
+            if Task.isCancelled { throw CancellationError() }
+            do {
+                let req = try makeRequest(settings: settings, path: path, method: "GET", timeout: 150)
+                let (data, resp) = try await performDataRequest(req, using: session(for: settings), priority: URLSessionTask.highPriority)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    let err = HubAPIError.httpError(code, Self.extractDetail(from: data) ?? "下载原图失败")
+                    if code >= 400 && code < 500 { throw err }
+                    throw err
+                }
+                let mime = http.value(forHTTPHeaderField: "Content-Type") ?? Self.sniffMIME(from: data)
+                rawOrigCache.setObject(RawMediaBox(data: data, mime: mime), forKey: rawKey as NSString, cost: data.count)
+                diskWrite(key: rawKey, data: data)
+                return (data, mime)
+            } catch {
+                lastErr = error
+                if Task.isCancelled { throw error }
+                if let urlErr = error as? URLError, urlErr.code == .cancelled { throw error }
+                if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 { throw error }
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+            }
+        }
+        throw lastErr
+    }
+
+    /// Returns full unscaled lossless UIImage for Crop/Flip editor, reusing cached raw bytes (0 network on LAN!)
+    /// and decoding completely off the main UI thread.
+    func fetchRawOriginalImage(settings: HubSettings, fileId: String) async throws -> UIImage {
+        let (data, _) = try await fetchOriginalData(settings: settings, fileId: fileId)
+        guard let img = await Self.decodeImageOffThread(data: data, maxPixelSize: 0) else {
+            throw HubAPIError.invalidImage
+        }
+        return img
     }
 
     // MARK: - API Calls

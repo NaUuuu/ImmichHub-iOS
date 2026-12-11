@@ -27,10 +27,20 @@ final class HubAPI: @unchecked Sendable {
         init(task: Task<UIImage, Error>) { self.task = task }
     }
 
+    private final class RawOrigBox: NSObject {
+        let data: Data
+        let mime: String
+        init(data: Data, mime: String) {
+            self.data = data
+            self.mime = mime
+        }
+    }
+
     private let session: URLSession
     private let wanSession: URLSession
     private let imageCache = NSCache<NSString, UIImage>()
     private let originalCache = NSCache<NSString, UIImage>()
+    private let rawOrigCache = NSCache<NSString, RawOrigBox>()
     private var cacheBusters: [String: String] = [:]
     private let busterLock = NSLock()
     private var inFlight: [String: InFlightEntry] = [:]
@@ -65,6 +75,8 @@ final class HubAPI: @unchecked Sendable {
         imageCache.totalCostLimit = 56 * 1024 * 1024
         originalCache.countLimit = 10
         originalCache.totalCostLimit = 96 * 1024 * 1024
+        rawOrigCache.countLimit = 4
+        rawOrigCache.totalCostLimit = 48 * 1024 * 1024
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -152,6 +164,7 @@ final class HubAPI: @unchecked Sendable {
     func clearImageCache() {
         imageCache.removeAllObjects()
         originalCache.removeAllObjects()
+        rawOrigCache.removeAllObjects()
         session.configuration.urlCache?.removeAllCachedResponses()
         wanSession.configuration.urlCache?.removeAllCachedResponses()
         diskQueue.async { [diskCacheDir] in
@@ -358,12 +371,14 @@ final class HubAPI: @unchecked Sendable {
                 var lastErr: Error = HubAPIError.invalidImage
                 for attempt in 0..<2 {
                     if Task.isCancelled { throw CancellationError() }
-                    let (data, _) = try await self.fetchImageData(settings: settings, assetId: assetId, kind: kind, priority: reqPriority)
+                    let (data, mime) = try await self.fetchImageData(settings: settings, assetId: assetId, kind: kind, priority: reqPriority)
                     if Task.isCancelled { throw CancellationError() }
                     if let img = await Self.decodeImageOffThread(data: data, maxPixelSize: maxPixelSize) {
                         let cost = Int(img.size.width * img.scale * img.size.height * img.scale * 4)
                         if kind == "original" {
                             self.originalCache.setObject(img, forKey: cacheKey, cost: cost)
+                            let rk = "\(assetId)|\(buster)" as NSString
+                            self.rawOrigCache.setObject(RawOrigBox(data: data, mime: mime), forKey: rk, cost: data.count)
                         } else {
                             self.imageCache.setObject(img, forKey: cacheKey, cost: cost)
                             self.writeDiskCache(data: data, kind: kind, variant: variant, assetId: assetId)
@@ -416,7 +431,13 @@ final class HubAPI: @unchecked Sendable {
         }
     }
 
+    func hasCachedOriginalData(for assetId: String) -> Bool {
+        let rk = "\(assetId)|\(cacheBuster(for: assetId))" as NSString
+        return rawOrigCache.object(forKey: rk) != nil
+    }
+
     /// Fetches full unscaled original image (for lossless Crop/Edit) decoded off the main thread.
+    /// Reuses cached raw original bytes when already viewed on LAN (0 duplicate network download!).
     func fetchRawOriginalImage(settings: HubSettings, assetId: String) async throws -> UIImage {
         let (data, _) = try await fetchImageData(settings: settings, assetId: assetId, kind: "original", priority: URLSessionTask.highPriority)
         guard let img = await Self.decodeImageOffThread(data: data, maxPixelSize: 0) else {
@@ -461,6 +482,12 @@ final class HubAPI: @unchecked Sendable {
 
     func fetchImageData(settings: HubSettings, assetId: String, kind: String, priority: Float = URLSessionTask.defaultPriority) async throws -> (Data, String) {
         let buster = cacheBuster(for: assetId)
+        if kind == "original" {
+            let rk = "\(assetId)|\(buster)" as NSString
+            if let hit = rawOrigCache.object(forKey: rk) {
+                return (hit.data, hit.mime)
+            }
+        }
         let q = buster.isEmpty ? "" : (kind == "thumb" || kind == "preview" ? "&t=\(buster)" : "?t=\(buster)")
 
         let path: String
@@ -503,6 +530,10 @@ final class HubAPI: @unchecked Sendable {
                     throw HubAPIError.invalidImage
                 }
                 let mime = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
+                if kind == "original" {
+                    let rk = "\(assetId)|\(buster)" as NSString
+                    rawOrigCache.setObject(RawOrigBox(data: data, mime: mime), forKey: rk, cost: data.count)
+                }
                 return (data, mime)
             } catch {
                 lastError = error

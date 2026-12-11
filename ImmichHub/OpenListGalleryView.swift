@@ -198,7 +198,16 @@ struct OpenListSpaceView: View {
                 isTrashMode: viewerIsTrash,
                 trashCount: trashTotal,
                 pendingFavorites: pendingFavs,
-                onClose: { viewerOpen = false },
+                onClose: {
+                    viewerOpen = false
+                    Task {
+                        if subTab == .trash {
+                            await loadTrash()
+                        } else {
+                            await refreshHealth()
+                        }
+                    }
+                },
                 onOpenTrash: {
                     viewerOpen = false
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
@@ -928,27 +937,36 @@ struct OpenListSpaceView: View {
     }
 
     private func purgeTrash(ids: [String], all: Bool) async {
+        // Optimistically remove from UI & badge immediately so purged items never linger visually
+        let removedCount = all ? trashItems.count : ids.count
+        await MainActor.run {
+            if all {
+                trashItems.removeAll()
+                selectedTrashIds.removeAll()
+                trashSelectMode = false
+                trashTotal = 0
+            } else {
+                trashItems.removeAll { ids.contains($0.id) }
+                selectedTrashIds.subtract(ids)
+                trashTotal = max(0, trashTotal - removedCount)
+            }
+            if viewerOpen && viewerIsTrash {
+                if trashItems.isEmpty { viewerOpen = false }
+                else if viewerIndex >= trashItems.count { viewerIndex = trashItems.count - 1 }
+            }
+        }
         do {
             let res = try await OpenListAPI.shared.purgeTrash(settings: settings, ids: ids, all: all)
             await MainActor.run {
-                if all {
-                    trashItems.removeAll()
-                    selectedTrashIds.removeAll()
-                    trashSelectMode = false
-                } else {
-                    trashItems.removeAll { ids.contains($0.id) }
-                    selectedTrashIds.subtract(ids)
-                }
-                trashTotal = res.trash_count ?? trashItems.count
-                if viewerOpen && viewerIsTrash {
-                    if trashItems.isEmpty { viewerOpen = false }
-                    else if viewerIndex >= trashItems.count { viewerIndex = trashItems.count - 1 }
+                if let srvCount = res.trash_count {
+                    trashTotal = srvCount
                 }
                 Haptics.success()
-                showToast("已彻底删除 \(res.count ?? 0) 张网盘文件")
+                showToast("已彻底删除 \(res.count ?? removedCount) 张网盘文件")
             }
         } catch {
             await MainActor.run { showToast("彻底删除失败: \(error.localizedDescription)") }
+            await loadTrash()
         }
     }
 
@@ -971,6 +989,18 @@ struct OpenListSpaceView: View {
 }
 
 // MARK: - High-Speed OpenList Photo Screening Viewer (Zoom + OCR + Crop + LAN GPU Matting + Instant Delete / Favorite)
+
+private struct OpenListEditorSession: Identifiable {
+    let id = UUID()
+    let item: OpenListItem
+    let image: UIImage
+}
+
+private struct OpenListMattingSession: Identifiable {
+    let id = UUID()
+    let item: OpenListItem
+    let preview: UIImage?
+}
 
 struct OpenListViewerView: View {
     @Binding var items: [OpenListItem]
@@ -1008,9 +1038,9 @@ struct OpenListViewerView: View {
     @State private var showOCRTextSheet = false
 
     @State private var sharePayload: SharePayload?
-    @State private var showEditor = false
-    @State private var editorSourceImage: UIImage?
-    @State private var showMatting = false
+    @State private var editorSession: OpenListEditorSession?
+    @State private var mattingSession: OpenListMattingSession?
+    @State private var prefetchTask: Task<Void, Never>?
     @State private var showPermDeleteAlert = false
 
     private var currentItem: OpenListItem? {
@@ -1160,40 +1190,40 @@ struct OpenListViewerView: View {
             }
             .preferredColorScheme(.dark)
         }
-        .fullScreenCover(isPresented: $showEditor) {
-            if let img = editorSourceImage, let item = currentItem {
-                PhotoEditorSheet(sourceImage: img, assetName: item.displayName) { data, saveAsNew, isPNG in
-                    await saveEditedResult(item: item, data: data, saveAsNew: saveAsNew, isPNG: isPNG)
-                }
+        .fullScreenCover(item: $editorSession) { session in
+            PhotoEditorSheet(sourceImage: session.image, assetName: session.item.displayName) { data, saveAsNew, isPNG in
+                await saveEditedResult(item: session.item, data: data, saveAsNew: saveAsNew, isPNG: isPNG)
             }
         }
-        .fullScreenCover(isPresented: $showMatting) {
-            if let item = currentItem {
-                PhotoMattingSheet(
-                    asset: AssetItem(id: item.id, name: item.displayName),
-                    initialPreview: loadedImage,
-                    isOpenList: true,
-                    onSavedToImmich: { oldId, newId, filename, replaced in
-                        let newName = filename ?? item.displayName
-                        let dir = (item.path as NSString).deletingLastPathComponent
-                        let newPath = (dir as NSString).appendingPathComponent(newName)
-                        let updated = OpenListItem(id: newId, path: newPath, folder: item.folder, name: newName, size: item.size, modified: nil)
-                        OpenListAPI.shared.bumpCacheBuster(for: oldId)
-                        OpenListAPI.shared.bumpCacheBuster(for: newId)
-                        if replaced {
-                            onItemReplaced(oldId, updated)
-                            reloadNonce += 1
-                            showToast("去背 PNG 已替换网盘原图")
-                        } else {
-                            let newIdx = onItemInserted(currentIndex, updated)
-                            currentIndex = newIdx
-                            reloadNonce += 1
-                            showToast("去背 PNG 已另存到网盘，已进入新图浏览")
-                        }
+        .fullScreenCover(item: $mattingSession) { session in
+            let item = session.item
+            PhotoMattingSheet(
+                asset: AssetItem(id: item.id, name: item.displayName),
+                initialPreview: session.preview,
+                isOpenList: true,
+                onSavedToImmich: { oldId, newId, filename, replaced in
+                    let newName = filename ?? item.displayName
+                    let dir = (item.path as NSString).deletingLastPathComponent
+                    let newPath = (dir as NSString).appendingPathComponent(newName)
+                    let updated = OpenListItem(id: newId, path: newPath, folder: item.folder, name: newName, size: item.size, modified: nil)
+                    OpenListAPI.shared.bumpCacheBuster(for: oldId)
+                    OpenListAPI.shared.bumpCacheBuster(for: newId)
+                    if replaced {
+                        onItemReplaced(oldId, updated)
+                        reloadNonce += 1
+                        showToast("去背 PNG 已替换网盘原图")
+                    } else {
+                        let newIdx = onItemInserted(currentIndex, updated)
+                        currentIndex = newIdx
+                        reloadNonce += 1
+                        showToast("去背 PNG 已另存到网盘，已进入新图浏览")
                     }
-                )
-                .environmentObject(settings)
-            }
+                }
+            )
+            .environmentObject(settings)
+        }
+        .onDisappear {
+            prefetchTask?.cancel()
         }
         .alert("彻底删除网盘原文件？", isPresented: $showPermDeleteAlert) {
             Button("取消", role: .cancel) {}
@@ -1299,7 +1329,7 @@ struct OpenListViewerView: View {
                     if settings.isOpenListLAN {
                         Button {
                             Haptics.light()
-                            showMatting = true
+                            Task { await openMatting() }
                         } label: {
                             Label("AI 智能去背 (电脑 GPU)", systemImage: "wand.and.stars")
                         }
@@ -1489,63 +1519,89 @@ struct OpenListViewerView: View {
 
     private func loadCurrentPhoto() async {
         guard let item = currentItem else { return }
+        prefetchTask?.cancel()
         let fileId = item.id
-        let instantHit = OpenListAPI.shared.cachedImmediateImage(for: fileId)
+
+        // Instant memory-cache check: distinguish already-loaded original vs thumb/preview placeholder
+        let cachedOrig = OpenListAPI.shared.cachedOriginalImage(for: fileId)
+        let cachedSmall = OpenListAPI.shared.cachedThumbOrPreviewImage(for: fileId)
+        let instantHit = cachedOrig ?? cachedSmall
+
         await MainActor.run {
             loadedImage = instantHit
-            if let hit = instantHit { ambientImage = hit }
+            ambientImage = cachedSmall ?? instantHit
             loadFailed = false
-            isShowingOriginal = false
+            isShowingOriginal = (cachedOrig != nil)
             isLoadingOriginal = false
             visualRotation = 0
             recognizedText = ""
             highlightLiveText = false
         }
 
-        // Step 1: Fast crisp preview (~80KB, 0ms cache hit on server when opened from grid!)
-        if let prev = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true) {
-            if Task.isCancelled { return }
-            await MainActor.run {
-                loadedImage = prev
-                ambientImage = prev
-                loadFailed = false
-            }
-        }
-
-        // Step 2: On LAN, immediately upgrade to lossless original! On VPS, keep fast thumbnail/preview!
         if settings.isOpenListLAN {
-            await MainActor.run { isLoadingOriginal = true }
+            // LAN mode: if original isn't already in RAM, fetch original DIRECTLY without serially blocking on preview!
+            if cachedOrig == nil {
+                await MainActor.run { isLoadingOriginal = true }
+                do {
+                    let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "original", highPriority: true)
+                    if Task.isCancelled { return }
+                    await MainActor.run {
+                        loadedImage = orig
+                        if ambientImage == nil { ambientImage = orig }
+                        isShowingOriginal = true
+                        isLoadingOriginal = false
+                        loadFailed = false
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    // Graceful fallback to preview if original failed transiently
+                    if let prev = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true),
+                       !Task.isCancelled {
+                        await MainActor.run {
+                            loadedImage = prev
+                            if ambientImage == nil { ambientImage = prev }
+                            isShowingOriginal = false
+                            isLoadingOriginal = false
+                            loadFailed = false
+                        }
+                    } else if !Task.isCancelled {
+                        await MainActor.run {
+                            isLoadingOriginal = false
+                            if loadedImage == nil { loadFailed = true }
+                        }
+                    }
+                }
+            }
+        } else {
+            // VPS mode: fast crisp 1080p preview (~80KB, 0ms cache hit on server when opened from grid!)
             do {
-                let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "original", highPriority: true)
+                let prev = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true)
                 if Task.isCancelled { return }
                 await MainActor.run {
-                    loadedImage = orig
-                    if ambientImage == nil { ambientImage = orig }
-                    isShowingOriginal = true
-                    isLoadingOriginal = false
+                    loadedImage = prev
+                    ambientImage = prev
                     loadFailed = false
                 }
             } catch {
                 if Task.isCancelled { return }
                 await MainActor.run {
-                    isLoadingOriginal = false
                     if loadedImage == nil { loadFailed = true }
                 }
             }
-        } else if loadedImage == nil {
-            await MainActor.run { loadFailed = true }
         }
 
-        // Step 3: Prefetch upcoming photos (1 original ahead on LAN; 2 previews ahead on VPS for instant screening!)
+        // Prefetch upcoming photos AFTER current photo settles (cancellable on rapid swipe!)
         let aheadCount = settings.isOpenListLAN ? 1 : 2
         let nextMode = settings.isOpenListLAN ? "original" : "preview"
-        for offset in 1...aheadCount {
+        let upcomingIds: [String] = (1...aheadCount).compactMap { offset in
             let idx = currentIndex + offset
-            if idx < items.count {
-                let nextId = items[idx].id
-                Task.detached(priority: .utility) { [settings] in
-                    _ = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: nextId, mode: nextMode, highPriority: false)
-                }
+            return idx < items.count ? items[idx].id : nil
+        }
+        let s = settings
+        prefetchTask = Task.detached(priority: .utility) {
+            for nextId in upcomingIds {
+                if Task.isCancelled { return }
+                _ = try? await OpenListAPI.shared.fetchImage(settings: s, fileId: nextId, mode: nextMode, highPriority: false)
             }
         }
     }
@@ -1615,28 +1671,39 @@ struct OpenListViewerView: View {
         }
     }
 
-    private func openEditor() async {
+    private func openMatting() async {
         guard let item = currentItem else { return }
-        if isShowingOriginal, let cur = loadedImage {
-            editorSourceImage = cur
-            showEditor = true
-            return
+        // Let iOS Menu dismissal finish cleanly before presenting fullScreenCover (prevents black-screen transition deadlock!)
+        try? await Task.sleep(nanoseconds: 160_000_000)
+        await MainActor.run {
+            mattingSession = OpenListMattingSession(item: item, preview: loadedImage)
         }
-        isBusyAction = true
-        showToast("正在加载原图进入裁剪…")
+    }
+
+    private func openEditor() async {
+        guard let item = currentItem, !isBusyAction else { return }
+        let alreadyCached = OpenListAPI.shared.hasCachedOriginalData(for: item.id) || (isShowingOriginal && loadedImage != nil)
+        await MainActor.run {
+            isBusyAction = true
+            if !alreadyCached {
+                showToast("正在加载原图进入裁剪…")
+            }
+        }
+        // Let iOS Menu dismissal finish cleanly so fullScreenCover NEVER collides with UIContextMenu dismissal!
+        try? await Task.sleep(nanoseconds: 160_000_000)
+
         do {
-            let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: item.id, mode: "original", highPriority: true)
+            // Reuses cached raw original bytes on LAN (0 network, <40ms off-thread decode!)
+            let orig = try await OpenListAPI.shared.fetchRawOriginalImage(settings: settings, fileId: item.id)
             await MainActor.run {
-                editorSourceImage = orig
                 isBusyAction = false
-                showEditor = true
+                editorSession = OpenListEditorSession(item: item, image: orig)
             }
         } catch {
             await MainActor.run {
                 isBusyAction = false
                 if let fallback = loadedImage {
-                    editorSourceImage = fallback
-                    showEditor = true
+                    editorSession = OpenListEditorSession(item: item, image: fallback)
                 } else {
                     showToast("加载原图失败: \(error.localizedDescription)")
                 }
@@ -1647,15 +1714,16 @@ struct OpenListViewerView: View {
     private func saveEditedResult(item: OpenListItem, data: Data, saveAsNew: Bool, isPNG: Bool) async {
         let stem = (item.displayName as NSString).deletingPathExtension
         let filename = "\(stem.isEmpty ? item.id : stem).\(isPNG ? "png" : "jpg")"
+        let mime = isPNG ? "image/png" : "image/jpeg"
         let localEditedImg = UIImage(data: data)
 
-        // Instant zero-wait optimistic display: seed local cache & viewer immediately!
+        // Instant zero-wait optimistic display: seed local cache & raw original bytes immediately!
         if !saveAsNew, let img = localEditedImg {
             await MainActor.run {
                 loadedImage = img
                 ambientImage = img
                 isShowingOriginal = true
-                OpenListAPI.shared.seedImageCache(for: item.id, image: img)
+                OpenListAPI.shared.seedImageCache(for: item.id, image: img, rawData: data, mime: mime)
             }
         }
 
@@ -1672,7 +1740,7 @@ struct OpenListViewerView: View {
                 Haptics.success()
                 if let updated = res.item {
                     if let img = localEditedImg {
-                        OpenListAPI.shared.seedImageCache(for: updated.id, image: img)
+                        OpenListAPI.shared.seedImageCache(for: updated.id, image: img, rawData: data, mime: mime)
                     }
                     if saveAsNew {
                         let newIdx = onItemInserted(currentIndex, updated)
@@ -1707,8 +1775,11 @@ struct OpenListViewerView: View {
 
     private func saveOriginalToPhotos() async {
         guard let item = currentItem, !isBusyAction else { return }
-        isBusyAction = true
-        showToast("正在下载无损原图…")
+        let cached = OpenListAPI.shared.hasCachedOriginalData(for: item.id)
+        await MainActor.run {
+            isBusyAction = true
+            if !cached { showToast("正在下载无损原图…") }
+        }
         do {
             let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: item.id)
             try await OriginalFileHelper.saveToPhotos(data: data, filename: item.displayName, mime: mime)
@@ -1727,8 +1798,11 @@ struct OpenListViewerView: View {
 
     private func shareOriginal() async {
         guard let item = currentItem, !isBusyAction else { return }
-        isBusyAction = true
-        showToast("正在准备原图分享…")
+        let cached = OpenListAPI.shared.hasCachedOriginalData(for: item.id)
+        await MainActor.run {
+            isBusyAction = true
+            if !cached { showToast("正在准备原图分享…") }
+        }
         do {
             let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: item.id)
             let url = try OriginalFileHelper.writeTempFile(data: data, suggestedName: item.displayName, mime: mime)

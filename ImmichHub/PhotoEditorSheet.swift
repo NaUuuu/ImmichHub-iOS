@@ -56,23 +56,54 @@ struct PhotoEditorSheet: View {
     @State private var activeHandle: CropHandle?
     @State private var saving = false
     @State private var sourceHasAlpha = false
+    /// Cached normalized/transformed display image so 60/120fps crop dragging NEVER re-renders an 8K image on the main thread!
+    @State private var normalizedBase: UIImage?
+    @State private var displayImage: UIImage?
 
-    private var transformedImage: UIImage {
-        renderTransformed(includeCrop: false)
+    private var activeImage: UIImage {
+        displayImage ?? normalizedBase ?? sourceImage
     }
 
     private var pixelSize: CGSize {
-        let img = transformedImage
+        let img = activeImage
         return CGSize(width: img.size.width * img.scale, height: img.size.height * img.scale)
+    }
+
+    private func rebuildDisplayImage() {
+        let base = normalizedBase ?? sourceImage
+        let rot = rotationSteps
+        let fh = flipH
+        let fv = flipV
+        if rot == 0 && !fh && !fv {
+            displayImage = base
+            return
+        }
+        Task.detached(priority: .userInitiated) {
+            let rendered = Self.applyTransform(to: base, rotationSteps: rot, flipH: fh, flipV: fv, cropRect: nil)
+            await MainActor.run {
+                if self.rotationSteps == rot && self.flipH == fh && self.flipV == fv {
+                    self.displayImage = rendered
+                }
+            }
+        }
     }
 
     private func triggerSave(saveAsNew: Bool) {
         Haptics.medium()
         saving = true
+        let base = normalizedBase ?? sourceImage
+        let rot = rotationSteps
+        let fh = flipH
+        let fv = flipV
+        let rect = cropRect
         Task {
-            let finalImg = renderTransformed(includeCrop: true)
-            let keepPNG = finalImg.hasAlphaTransparency()
-            let data = keepPNG ? finalImg.pngData() : finalImg.jpegData(compressionQuality: 0.95)
+            let (data, keepPNG): (Data?, Bool) = await Task.detached(priority: .userInitiated) {
+                let norm = base.normalizedOrientation()
+                let finalImg = Self.applyTransform(to: norm, rotationSteps: rot, flipH: fh, flipV: fv, cropRect: rect)
+                let png = finalImg.hasAlphaTransparency()
+                let encoded = png ? finalImg.pngData() : finalImg.jpegData(compressionQuality: 0.95)
+                return (encoded, png)
+            }.value
             if let data = data {
                 await onSave(data, saveAsNew, keepPNG)
             }
@@ -148,7 +179,7 @@ struct PhotoEditorSheet: View {
 
                 // Interactive Crop Canvas Stage
                 GeometryReader { stage in
-                    let img = transformedImage
+                    let img = activeImage
                     let imgSize = CGSize(width: max(1, img.size.width), height: max(1, img.size.height))
                     let pad: CGFloat = 18
                     let availW = max(60, stage.size.width - pad * 2)
@@ -221,25 +252,31 @@ struct PhotoEditorSheet: View {
                             let c = cropRect
                             cropRect = CGRect(x: c.minY, y: 1 - c.maxX, width: c.height, height: c.width)
                             rotationSteps = (rotationSteps + 3) % 4
+                            rebuildDisplayImage()
                             if selectedRatio != .free {
-                                applyPreset(selectedRatio, imgSize: pixelSize)
+                                let swapped = CGSize(width: pixelSize.height, height: pixelSize.width)
+                                applyPreset(selectedRatio, imgSize: swapped)
                             }
                         }
                         editorActionButton(icon: "rotate.right", label: "右旋") {
                             let c = cropRect
                             cropRect = CGRect(x: 1 - c.maxY, y: c.minX, width: c.height, height: c.width)
                             rotationSteps = (rotationSteps + 1) % 4
+                            rebuildDisplayImage()
                             if selectedRatio != .free {
-                                applyPreset(selectedRatio, imgSize: pixelSize)
+                                let swapped = CGSize(width: pixelSize.height, height: pixelSize.width)
+                                applyPreset(selectedRatio, imgSize: swapped)
                             }
                         }
                         editorActionButton(icon: "arrow.left.and.right.righttriangle.left.righttriangle.right", label: "水平") {
                             cropRect.origin.x = 1 - cropRect.maxX
                             if rotationSteps % 2 == 0 { flipH.toggle() } else { flipV.toggle() }
+                            rebuildDisplayImage()
                         }
                         editorActionButton(icon: "arrow.up.and.down.righttriangle.up.righttriangle.down", label: "垂直") {
                             cropRect.origin.y = 1 - cropRect.maxY
                             if rotationSteps % 2 == 0 { flipV.toggle() } else { flipH.toggle() }
+                            rebuildDisplayImage()
                         }
                         editorActionButton(icon: "arrow.counterclockwise", label: "重置") {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
@@ -249,6 +286,7 @@ struct PhotoEditorSheet: View {
                                 selectedRatio = .free
                                 cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
                             }
+                            rebuildDisplayImage()
                         }
                     }
                 }
@@ -260,8 +298,19 @@ struct PhotoEditorSheet: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear {
-            sourceHasAlpha = sourceImage.hasAlphaTransparency()
+        .task {
+            let src = sourceImage
+            let (norm, alpha): (UIImage, Bool) = await Task.detached(priority: .userInitiated) {
+                let n = src.normalizedOrientation()
+                return (n, n.hasAlphaTransparency())
+            }.value
+            await MainActor.run {
+                normalizedBase = norm
+                if displayImage == nil {
+                    displayImage = norm
+                }
+                sourceHasAlpha = alpha
+            }
         }
     }
 
@@ -549,9 +598,9 @@ struct PhotoEditorSheet: View {
         )
     }
 
-    // MARK: - Full-Resolution Render & Crop
-    private func renderTransformed(includeCrop: Bool) -> UIImage {
-        var img = sourceImage.normalizedOrientation()
+    // MARK: - Full-Resolution Render & Crop (Off-Thread Safe)
+    private static func applyTransform(to base: UIImage, rotationSteps: Int, flipH: Bool, flipV: Bool, cropRect: CGRect?) -> UIImage {
+        var img = base
         if rotationSteps != 0 {
             img = img.rotatedByDegrees(CGFloat(rotationSteps * 90))
         }
@@ -567,7 +616,7 @@ struct PhotoEditorSheet: View {
                 img.draw(in: CGRect(x: -img.size.width / 2, y: -img.size.height / 2, width: img.size.width, height: img.size.height))
             }
         }
-        if includeCrop, let cgImg = img.cgImage {
+        if let cropRect = cropRect, let cgImg = img.cgImage {
             let w = CGFloat(cgImg.width)
             let h = CGFloat(cgImg.height)
             let rect = CGRect(

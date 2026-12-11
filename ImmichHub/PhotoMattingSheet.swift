@@ -1060,16 +1060,21 @@ struct PhotoMattingSheet: View {
         isInitializing = true
         statusText = "PC GPU 自动去背中…"
 
-        // Ensure we have a crisp normalized base image for local GPU compositing
-        var sourceImg = initialPreview?.normalizedOrientation()
+        // Ensure we have a crisp normalized base image for local GPU compositing (off main thread!)
+        var sourceImg: UIImage?
+        if let initPrev = initialPreview {
+            sourceImg = await Task.detached(priority: .userInitiated) {
+                initPrev.normalizedOrientation()
+            }.value
+        }
         if sourceImg == nil {
             if isOpenList {
                 if let ui = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: asset.id, mode: "preview") {
-                    sourceImg = ui.normalizedOrientation()
+                    sourceImg = await Task.detached(priority: .userInitiated) { ui.normalizedOrientation() }.value
                 }
             } else if let (data, _) = try? await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "preview"),
                let ui = UIImage(data: data) {
-                sourceImg = ui.normalizedOrientation()
+                sourceImg = await Task.detached(priority: .userInitiated) { ui.normalizedOrientation() }.value
             }
         }
         baseImage = sourceImg

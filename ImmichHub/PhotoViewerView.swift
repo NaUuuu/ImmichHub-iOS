@@ -1,6 +1,18 @@
 import SwiftUI
 import UIKit
 
+private struct ImmichEditorSession: Identifiable {
+    let id = UUID()
+    let asset: AssetItem
+    let image: UIImage
+}
+
+private struct ImmichMattingSession: Identifiable {
+    let id = UUID()
+    let asset: AssetItem
+    let preview: UIImage?
+}
+
 struct PhotoViewerView: View {
     @Binding var items: [AssetItem]
     @Binding var currentIndex: Int
@@ -33,9 +45,8 @@ struct PhotoViewerView: View {
     @State private var showOCRTextSheet = false
 
     @State private var sharePayload: SharePayload?
-    @State private var showEditor = false
-    @State private var editorSourceImage: UIImage?
-    @State private var showMatting = false
+    @State private var editorSession: ImmichEditorSession?
+    @State private var mattingSession: ImmichMattingSession?
     @State private var showPermDeleteAlert = false
 
     private var currentAsset: AssetItem? {
@@ -178,34 +189,31 @@ struct PhotoViewerView: View {
         .sheet(isPresented: $showOCRTextSheet) {
             OCRTextSheet(text: recognizedText)
         }
-        .fullScreenCover(isPresented: $showEditor) {
-            if let img = editorSourceImage, let asset = currentAsset {
-                PhotoEditorSheet(sourceImage: img, assetName: asset.displayName) { editedData, saveAsNew, isPNG in
-                    await saveEditedImage(asset: asset, data: editedData, saveAsNew: saveAsNew, isPNG: isPNG)
-                }
+        .fullScreenCover(item: $editorSession) { session in
+            PhotoEditorSheet(sourceImage: session.image, assetName: session.asset.displayName) { editedData, saveAsNew, isPNG in
+                await saveEditedImage(asset: session.asset, data: editedData, saveAsNew: saveAsNew, isPNG: isPNG)
             }
         }
-        .fullScreenCover(isPresented: $showMatting) {
-            if let asset = currentAsset {
-                PhotoMattingSheet(asset: asset, initialPreview: loadedImage) { oldId, newId, filename, replaced in
-                    if replaced {
-                        onAssetReplaced(oldId, newId)
-                    } else {
-                        let stem = (asset.displayName as NSString).deletingPathExtension
-                        let fname = (filename?.isEmpty == false) ? filename! : "\(stem.isEmpty ? newId : stem)_cutout.png"
-                        let newItem = AssetItem(id: newId, name: fname, type: "IMAGE", trashedAt: nil, createdAt: nil)
-                        let insertIdx = min(currentIndex + 1, items.count)
-                        items.insert(newItem, at: insertIdx)
-                        currentIndex = insertIdx
-                    }
-                    Task {
-                        let kind = isExternalDataSaver ? "preview" : "original"
-                        if let fresh = try? await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind) {
-                            await MainActor.run {
-                                loadedImage = fresh
-                                isShowingOriginal = !isExternalDataSaver
-                                showToast(replaced ? "去背 PNG 已替换原图" : "已存为新图，已进入新图浏览")
-                            }
+        .fullScreenCover(item: $mattingSession) { session in
+            let asset = session.asset
+            PhotoMattingSheet(asset: asset, initialPreview: session.preview) { oldId, newId, filename, replaced in
+                if replaced {
+                    onAssetReplaced(oldId, newId)
+                } else {
+                    let stem = (asset.displayName as NSString).deletingPathExtension
+                    let fname = (filename?.isEmpty == false) ? filename! : "\(stem.isEmpty ? newId : stem)_cutout.png"
+                    let newItem = AssetItem(id: newId, name: fname, type: "IMAGE", trashedAt: nil, createdAt: nil)
+                    let insertIdx = min(currentIndex + 1, items.count)
+                    items.insert(newItem, at: insertIdx)
+                    currentIndex = insertIdx
+                }
+                Task {
+                    let kind = isExternalDataSaver ? "preview" : "original"
+                    if let fresh = try? await HubAPI.shared.fetchImage(settings: settings, assetId: newId, kind: kind) {
+                        await MainActor.run {
+                            loadedImage = fresh
+                            isShowingOriginal = !isExternalDataSaver
+                            showToast(replaced ? "去背 PNG 已替换原图" : "已存为新图，已进入新图浏览")
                         }
                     }
                 }
@@ -337,7 +345,7 @@ struct PhotoViewerView: View {
                     Button {
                         Haptics.light()
                         if settings.mode == .hubServer {
-                            showMatting = true
+                            Task { await openMatting() }
                         } else {
                             showToast("AI 智能去背由电脑端 GPU 加速，请在设置中切换到「ImmichHub 服务」模式")
                         }
@@ -734,8 +742,11 @@ struct PhotoViewerView: View {
     private func shareOriginal() async {
         guard let asset = currentAsset, !isBusyAction else { return }
         Haptics.light()
-        isBusyAction = true
-        showToast("正在获取原图用于分享…")
+        let cached = HubAPI.shared.hasCachedOriginalData(for: asset.id)
+        await MainActor.run {
+            isBusyAction = true
+            if !cached { showToast("正在获取原图用于分享…") }
+        }
         do {
             let (data, mime) = try await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "original")
             let url = try OriginalFileHelper.writeTempFile(data: data, suggestedName: asset.displayName, mime: mime)
@@ -772,17 +783,28 @@ struct PhotoViewerView: View {
         }
     }
 
+    private func openMatting() async {
+        guard let asset = currentAsset else { return }
+        try? await Task.sleep(nanoseconds: 160_000_000)
+        await MainActor.run {
+            mattingSession = ImmichMattingSession(asset: asset, preview: loadedImage)
+        }
+    }
+
     private func openEditor() async {
         guard let asset = currentAsset, !isBusyAction else { return }
         Haptics.light()
-        isBusyAction = true
-        showToast("正在加载原图进入编辑…")
+        let cached = HubAPI.shared.hasCachedOriginalData(for: asset.id)
+        await MainActor.run {
+            isBusyAction = true
+            if !cached { showToast("正在加载原图进入编辑…") }
+        }
+        try? await Task.sleep(nanoseconds: 160_000_000)
         do {
             let img = try await HubAPI.shared.fetchRawOriginalImage(settings: settings, assetId: asset.id)
             await MainActor.run {
                 isBusyAction = false
-                editorSourceImage = img
-                showEditor = true
+                editorSession = ImmichEditorSession(asset: asset, image: img)
             }
         } catch {
             await MainActor.run {
