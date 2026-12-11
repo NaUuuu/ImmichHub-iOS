@@ -544,4 +544,59 @@ final class OpenListAPI: @unchecked Sendable {
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["session_id": sessionId])
         _ = try? await performDataRequest(req, using: lanSession)
     }
+
+    // MARK: - 123Pan Token Auto-Sync Controls (Talks to Windows ImmichHub LAN or frp URL)
+
+    private func windowsHubBaseURL(for settings: HubSettings) -> String {
+        if settings.mode == .hubServer && !settings.activeResolvedURL.isEmpty {
+            return HubSettings.normalizeURL(settings.activeResolvedURL)
+        }
+        let lan = HubSettings.normalizeURL(settings.hubLANURL)
+        if !lan.isEmpty { return lan }
+        return HubSettings.normalizeURL(settings.hubExternalURL)
+    }
+
+    func fetchTokenSyncStatus(settings: HubSettings) async throws -> OpenListTokenSyncStatus {
+        let base = windowsHubBaseURL(for: settings)
+        guard !base.isEmpty, let url = URL(string: base + "/api/openlist/token-sync/status") else {
+            throw HubAPIError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        let (data, resp) = try await performDataRequest(req, using: lanSession)
+        return try decodeJSON(OpenListTokenSyncStatus.self, data: data, response: resp)
+    }
+
+    func setTokenSyncEnabled(settings: HubSettings, enabled: Bool) async throws -> OpenListTokenSyncStatus {
+        let base = windowsHubBaseURL(for: settings)
+        guard !base.isEmpty, let url = URL(string: base + "/api/openlist/token-sync/toggle") else {
+            throw HubAPIError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
+        let (data, resp) = try await performDataRequest(req, using: lanSession)
+        struct ToggleResp: Codable { var ok: Bool?; var status: OpenListTokenSyncStatus? }
+        let out = try decodeJSON(ToggleResp.self, data: data, response: resp)
+        return out.status ?? OpenListTokenSyncStatus(enabled: enabled)
+    }
+
+    func triggerTokenSyncNow(settings: HubSettings, force: Bool = true) async throws -> OpenListTokenSyncResult {
+        let base = windowsHubBaseURL(for: settings)
+        guard !base.isEmpty, let url = URL(string: base + "/api/openlist/token-sync/now") else {
+            throw HubAPIError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["force": force])
+        let (data, resp) = try await performDataRequest(req, using: lanSession)
+        if let decoded = try? JSONDecoder().decode(OpenListTokenSyncResult.self, from: data) {
+            return decoded
+        }
+        return try decodeJSON(OpenListTokenSyncResult.self, data: data, response: resp)
+    }
 }

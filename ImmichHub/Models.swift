@@ -279,6 +279,25 @@ struct OpenListRestoreResponse: Codable {
     var trash_count: Int?
 }
 
+struct OpenListTokenSyncStatus: Codable {
+    var enabled: Bool?
+    var mount_path: String?
+    var syncing: Bool?
+    var last_sync_at: Int64?
+    var last_status: String?
+    var last_error: String?
+    var exp_unix: Int64?
+    var exp_date: String?
+}
+
+struct OpenListTokenSyncResult: Codable {
+    var ok: Bool?
+    var changed: Bool?
+    var message: String?
+    var detail: String?
+    var status: OpenListTokenSyncStatus?
+}
+
 struct OpenListEditResponse: Codable {
     var ok: Bool?
     var old_id: String?

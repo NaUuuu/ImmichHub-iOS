@@ -785,6 +785,10 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) var dismiss
     let onSaved: () -> Void
     @State private var scanning = false
+    @State private var tokenSyncEnabled = true
+    @State private var tokenSyncLoaded = false
+    @State private var tokenSyncBusy = false
+    @State private var tokenSyncMsg = ""
 
     var body: some View {
         NavigationStack {
@@ -927,6 +931,58 @@ struct SettingsSheet: View {
                         }
                     }
                     .disabled(scanning)
+
+                    Toggle("自动同步 123 Token 到 VPS", isOn: Binding(
+                        get: { tokenSyncEnabled },
+                        set: { newVal in
+                            tokenSyncEnabled = newVal
+                            Task {
+                                if let st = try? await OpenListAPI.shared.setTokenSyncEnabled(settings: settings, enabled: newVal) {
+                                    await MainActor.run {
+                                        tokenSyncEnabled = st.enabled ?? newVal
+                                        tokenSyncMsg = newVal ? "已开启每 6 小时自动同步" : "已关闭自动同步"
+                                    }
+                                } else {
+                                    await MainActor.run {
+                                        tokenSyncMsg = "需电脑端在线才可修改自动同步开关"
+                                    }
+                                }
+                            }
+                        }
+                    ))
+
+                    Button {
+                        tokenSyncBusy = true
+                        tokenSyncMsg = "正在从电脑端同步到 VPS…"
+                        Task {
+                            do {
+                                let res = try await OpenListAPI.shared.triggerTokenSyncNow(settings: settings, force: true)
+                                await MainActor.run {
+                                    tokenSyncBusy = false
+                                    tokenSyncMsg = res.message ?? res.detail ?? (res.ok == true ? "同步成功" : "同步失败")
+                                    if res.ok == true { Haptics.success() }
+                                }
+                            } catch {
+                                await MainActor.run {
+                                    tokenSyncBusy = false
+                                    tokenSyncMsg = "同步失败（需电脑端在线）: \(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text(tokenSyncBusy ? "正在同步 123 Token…" : "立即同步 123 Token 到 VPS")
+                            Spacer()
+                            if tokenSyncBusy { ProgressView() }
+                        }
+                    }
+                    .disabled(tokenSyncBusy)
+
+                    if !tokenSyncMsg.isEmpty {
+                        Text(tokenSyncMsg)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                 } header: {
                     Text("OpenList 网盘筛选")
                 } footer: {
@@ -968,5 +1024,18 @@ struct SettingsSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+        .task {
+            if !tokenSyncLoaded, let st = try? await OpenListAPI.shared.fetchTokenSyncStatus(settings: settings) {
+                await MainActor.run {
+                    tokenSyncLoaded = true
+                    tokenSyncEnabled = st.enabled ?? true
+                    if let err = st.last_error, !err.isEmpty {
+                        tokenSyncMsg = "上次异常: \(err)"
+                    } else if let s = st.last_status, !s.isEmpty {
+                        tokenSyncMsg = s
+                    }
+                }
+            }
+        }
     }
 }
