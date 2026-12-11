@@ -107,6 +107,186 @@ struct TrashActionResponse: Codable {
     var detail: String?
 }
 
+enum AppSpace: String, CaseIterable, Identifiable {
+    case immich = "immich"
+    case openlist = "openlist"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .immich: return "Immich"
+        case .openlist: return "网盘筛选"
+        }
+    }
+}
+
+enum OpenListRoutePreference: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case lanOnly = "lan"
+    case vpsOnly = "vps"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "自动切换 (局域网优先)"
+        case .lanOnly: return "仅局域网 OpenList"
+        case .vpsOnly: return "仅 VPS OpenList"
+        }
+    }
+}
+
+enum OpenListActiveRoute: Equatable {
+    case discovering
+    case lan
+    case vps
+    case offline
+
+    var label: String {
+        switch self {
+        case .discovering: return "检测中"
+        case .lan: return "局域网·原图"
+        case .vps: return "VPS·缩略图"
+        case .offline: return "未连接"
+        }
+    }
+}
+
+struct OpenListItem: Identifiable, Hashable, Codable {
+    var id: String
+    var path: String
+    var folder: String?
+    var name: String
+    var size: Int64?
+    var modified: String?
+
+    var displayName: String {
+        name.isEmpty ? id : name
+    }
+}
+
+struct OpenListTrashItem: Identifiable, Hashable, Codable {
+    var id: String
+    var path: String
+    var folder: String?
+    var name: String
+    var size: Int64?
+    var deleted_at: Int64?
+    var expire_at: Int64?
+    var remaining_sec: Int64?
+    var status: String?
+    var last_err: String?
+
+    var displayName: String { name.isEmpty ? id : name }
+
+    var remainingBadge: String {
+        let sec = remaining_sec ?? 0
+        if sec <= 0 { return "即将删除" }
+        if sec < 60 { return "\(sec)秒后删" }
+        return "\((sec + 59) / 60)分后删"
+    }
+
+    func toFileItem() -> OpenListItem {
+        OpenListItem(id: id, path: path, folder: folder, name: name, size: size, modified: nil)
+    }
+}
+
+struct OpenListTrashResponse: Codable {
+    var items: [OpenListTrashItem]?
+    var total: Int?
+    var trash_ttl_minutes: Int?
+}
+
+struct OpenListBrowseEntry: Identifiable, Hashable, Codable {
+    var name: String
+    var path: String
+    var is_dir: Bool
+    var size: Int64?
+
+    var id: String { path }
+}
+
+struct OpenListBrowseResponse: Codable {
+    var path: String
+    var total: Int?
+    var entries: [OpenListBrowseEntry]?
+}
+
+struct OpenListScanProgress: Codable, Equatable {
+    var scanning: Bool?
+    var current_folder: String?
+    var scanned_dirs: Int?
+    var found_images: Int?
+    var last_error: String?
+    var last_done_at: Int64?
+}
+
+struct OpenListHealthResponse: Codable {
+    var ok: Bool?
+    var mode: String?
+    var configured: Bool?
+    var openlist_ok: Bool?
+    var openlist_version: String?
+    var indexed_count: Int?
+    var trash_count: Int?
+    var trash_ttl_minutes: Int?
+    var pending_favorites: Int?
+    var folders: [String]?
+    var scan: OpenListScanProgress?
+    var matting_available: Bool?
+}
+
+struct OpenListFavoriteTask: Identifiable, Hashable, Codable {
+    var id: String
+    var path: String
+    var name: String
+    var size: Int64?
+    var created_at: Int64?
+    var updated_at: Int64?
+    var status: String
+    var attempts: Int?
+    var immich_asset_id: String?
+    var last_err: String?
+
+    var statusLabel: String {
+        switch status {
+        case "pending": return "排队中"
+        case "waiting_pc": return "等待电脑上线"
+        case "uploading": return "上传中"
+        case "done": return "已入库并删原图"
+        case "done_readonly": return "已入库(只读盘)"
+        case "failed": return "失败"
+        default: return status
+        }
+    }
+}
+
+struct OpenListFavoritesResponse: Codable {
+    var items: [OpenListFavoriteTask]?
+    var pending: Int?
+}
+
+struct OpenListDeleteResponse: Codable {
+    var ok: Bool?
+    var count: Int?
+    var trash_ttl_minutes: Int?
+    var trash_count: Int?
+}
+
+struct OpenListRestoreResponse: Codable {
+    var ok: Bool?
+    var count: Int?
+    var items: [OpenListItem]?
+    var trash_count: Int?
+}
+
+struct OpenListEditResponse: Codable {
+    var ok: Bool?
+    var old_id: String?
+    var new_id: String?
+    var filename: String?
+    var item: OpenListItem?
+}
+
 struct HubHealthResponse: Codable {
     var ok: Bool?
     var app: String?
@@ -115,6 +295,8 @@ struct HubHealthResponse: Codable {
     var lan_url: String?
     var port: Int?
     var external_url: String?
+    var openlist_vps_url: String?
+    var openlist_vps_token: String?
 }
 
 final class HubSettings: ObservableObject {
@@ -134,9 +316,63 @@ final class HubSettings: ObservableObject {
     @AppStorage("gridColumns") var gridColumns: Int = 2
     @AppStorage("wanImageQuality") var wanQualityRaw: String = WANImageQuality.fast.rawValue
 
+    // OpenList Cloud Screening settings (persisted independently so VPS works even when PC is powered off!)
+    @AppStorage("olRoutePreference") var olRoutePrefRaw: String = OpenListRoutePreference.auto.rawValue
+    @AppStorage("olVPSURL") var olVPSURL: String = ""
+    @AppStorage("olVPSToken") var olVPSToken: String = ""
+    @AppStorage("olTrashTTLMinutes") var olTrashTTLMinutes: Int = 15
+
     // Live active resolved endpoint for HubServer mode
     @Published var activeRoute: ActiveRouteKind = .discovering
     @Published var activeResolvedURL: String = ""
+
+    // Live active resolved endpoint for OpenList screening mode
+    @Published var olActiveRoute: OpenListActiveRoute = .discovering
+    @Published var olActiveURL: String = ""
+    @Published var olMattingAvailable: Bool = false
+
+    var olRoutePreference: OpenListRoutePreference {
+        get { OpenListRoutePreference(rawValue: olRoutePrefRaw) ?? .auto }
+        set { olRoutePrefRaw = newValue.rawValue; objectWillChange.send() }
+    }
+
+    /// True when OpenList screening is currently routed via VPS (thumbnail/preview mode).
+    var isOpenListVPS: Bool {
+        olActiveRoute == .vps
+    }
+
+    /// True when OpenList screening is on LAN Windows ImmichHub (original + GPU matting available).
+    var isOpenListLAN: Bool {
+        olActiveRoute == .lan
+    }
+
+    /// Base URL for active OpenList service (LAN ImmichHub or remote VPS OpenList server).
+    var olNormalizedBaseURL: String {
+        if !olActiveURL.isEmpty {
+            return Self.normalizeURL(olActiveURL)
+        }
+        if olRoutePreference == .vpsOnly {
+            return Self.normalizeURL(olVPSURL)
+        }
+        let lan = Self.normalizeURL(hubLANURL)
+        if !lan.isEmpty && olRoutePreference != .vpsOnly {
+            return lan
+        }
+        return Self.normalizeURL(olVPSURL)
+    }
+
+    /// Auth token sent ONLY to VPS openlist-hub endpoint.
+    var olEffectiveToken: String {
+        if olActiveRoute == .vps {
+            return olVPSToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let active = Self.normalizeURL(olActiveURL)
+        let vps = Self.normalizeURL(olVPSURL)
+        if !vps.isEmpty && active == vps {
+            return olVPSToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
 
     var mode: ConnectionMode {
         get { ConnectionMode(rawValue: modeRaw) ?? .hubServer }

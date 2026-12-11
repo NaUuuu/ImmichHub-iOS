@@ -578,6 +578,7 @@ private struct CheckerboardView: View {
 struct PhotoMattingSheet: View {
     let asset: AssetItem
     let initialPreview: UIImage?
+    var isOpenList: Bool = false
     var onSavedToImmich: ((_ oldId: String, _ newId: String, _ filename: String?, _ replaced: Bool) -> Void)? = nil
 
     @EnvironmentObject var settings: HubSettings
@@ -667,21 +668,26 @@ struct PhotoMattingSheet: View {
         .onDisappear {
             if let sid = sessionId {
                 let s = settings
+                let ol = isOpenList
                 Task {
-                    await HubAPI.shared.mattingClose(settings: s, sessionId: sid)
+                    if ol {
+                        await OpenListAPI.shared.mattingClose(settings: s, sessionId: sid)
+                    } else {
+                        await HubAPI.shared.mattingClose(settings: s, sessionId: sid)
+                    }
                 }
             }
         }
         .sheet(item: $sharePayload) { payload in
             ActivityView(activityItems: [payload.fileURL])
         }
-        .alert("替换 Immich 原图？", isPresented: $showReplaceConfirm) {
+        .alert(isOpenList ? "替换网盘原图？" : "替换 Immich 原图？", isPresented: $showReplaceConfirm) {
             Button("取消", role: .cancel) {}
             Button("确认替换", role: .destructive) {
                 Task { await saveCutoutToImmich(replaceOriginal: true) }
             }
         } message: {
-            Text("将用当前去背结果替换 Immich 中的原图，旧原图会移入回收站。")
+            Text(isOpenList ? "将用当前去背结果替换网盘中的原图。" : "将用当前去背结果替换 Immich 中的原图，旧原图会移入回收站。")
         }
     }
 
@@ -768,13 +774,13 @@ struct PhotoMattingSheet: View {
                 Button {
                     Task { await saveCutoutToImmich(replaceOriginal: false) }
                 } label: {
-                    Label("存为新图到 Immich（保留原图）", systemImage: "plus.square.on.square")
+                    Label(isOpenList ? "另存为网盘新图（保留原图）" : "存为新图到 Immich（保留原图）", systemImage: "plus.square.on.square")
                 }
 
                 Button(role: .destructive) {
                     showReplaceConfirm = true
                 } label: {
-                    Label("替换 Immich 原图", systemImage: "arrow.triangle.2.circlepath")
+                    Label(isOpenList ? "替换网盘原图" : "替换 Immich 原图", systemImage: "arrow.triangle.2.circlepath")
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -1057,7 +1063,11 @@ struct PhotoMattingSheet: View {
         // Ensure we have a crisp normalized base image for local GPU compositing
         var sourceImg = initialPreview?.normalizedOrientation()
         if sourceImg == nil {
-            if let (data, _) = try? await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "preview"),
+            if isOpenList {
+                if let ui = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: asset.id, mode: "preview") {
+                    sourceImg = ui.normalizedOrientation()
+                }
+            } else if let (data, _) = try? await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "preview"),
                let ui = UIImage(data: data) {
                 sourceImg = ui.normalizedOrientation()
             }
@@ -1065,14 +1075,23 @@ struct PhotoMattingSheet: View {
         baseImage = sourceImg
 
         do {
-            let resp = try await HubAPI.shared.mattingInit(settings: settings, assetId: asset.id)
+            let resp: MattingInitResponse
+            if isOpenList {
+                resp = try await OpenListAPI.shared.mattingInit(settings: settings, fileId: asset.id)
+            } else {
+                resp = try await HubAPI.shared.mattingInit(settings: settings, assetId: asset.id)
+            }
             sessionId = resp.session_id
             origSizeText = "\(resp.orig_w)×\(resp.orig_h)"
             canUndo = resp.can_undo ?? false
             canRedo = resp.can_redo ?? false
 
             if baseImage == nil {
-                if let (data, _) = try? await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "preview"),
+                if isOpenList {
+                    if let ui = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: asset.id, mode: "preview") {
+                        baseImage = ui.normalizedOrientation()
+                    }
+                } else if let (data, _) = try? await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "preview"),
                    let ui = UIImage(data: data) {
                     baseImage = ui.normalizedOrientation()
                 }
@@ -1100,13 +1119,24 @@ struct PhotoMattingSheet: View {
         isBusy = true
         statusText = mode.isManual ? "更新笔刷…" : "SAM 2.1 智能识别中…"
         do {
-            let resp = try await HubAPI.shared.mattingRefine(
-                settings: settings,
-                sessionId: sid,
-                mode: mode.rawValue,
-                points: pts,
-                radius: manualRadius
-            )
+            let resp: MattingStepResponse
+            if isOpenList {
+                resp = try await OpenListAPI.shared.mattingRefine(
+                    settings: settings,
+                    sessionId: sid,
+                    mode: mode.rawValue,
+                    points: pts,
+                    radius: manualRadius
+                )
+            } else {
+                resp = try await HubAPI.shared.mattingRefine(
+                    settings: settings,
+                    sessionId: sid,
+                    mode: mode.rawValue,
+                    points: pts,
+                    radius: manualRadius
+                )
+            }
             if let base = baseImage,
                let comp = MattingCompositor.composite(source: base, maskBase64: resp.mask_png_b64) {
                 cutoutImage = comp
@@ -1129,7 +1159,12 @@ struct PhotoMattingSheet: View {
         isBusy = true
         statusText = "\(label)中…"
         do {
-            let resp = try await HubAPI.shared.mattingStep(settings: settings, action: action, sessionId: sid)
+            let resp: MattingStepResponse
+            if isOpenList {
+                resp = try await OpenListAPI.shared.mattingStep(settings: settings, action: action, sessionId: sid)
+            } else {
+                resp = try await HubAPI.shared.mattingStep(settings: settings, action: action, sessionId: sid)
+            }
             if let base = baseImage,
                let comp = MattingCompositor.composite(source: base, maskBase64: resp.mask_png_b64) {
                 cutoutImage = comp
@@ -1150,13 +1185,24 @@ struct PhotoMattingSheet: View {
         let bg = effectiveExportBgHex
         statusText = bg.isEmpty ? "生成无损透明 PNG…" : "生成含底色 PNG…"
         do {
-            let pngData = try await HubAPI.shared.mattingExportPNG(
-                settings: settings,
-                sessionId: sid,
-                assetId: asset.id,
-                name: asset.displayName,
-                bgColor: bg
-            )
+            let pngData: Data
+            if isOpenList {
+                pngData = try await OpenListAPI.shared.mattingExportPNG(
+                    settings: settings,
+                    sessionId: sid,
+                    fileId: asset.id,
+                    name: asset.displayName,
+                    bgColor: bg
+                )
+            } else {
+                pngData = try await HubAPI.shared.mattingExportPNG(
+                    settings: settings,
+                    sessionId: sid,
+                    assetId: asset.id,
+                    name: asset.displayName,
+                    bgColor: bg
+                )
+            }
             try await OriginalFileHelper.saveToPhotos(data: pngData, filename: exportFilename, mime: "image/png")
             Haptics.success()
             statusText = "已保存到相册 (PNG)"
@@ -1174,13 +1220,24 @@ struct PhotoMattingSheet: View {
         let bg = effectiveExportBgHex
         statusText = "生成无损 PNG…"
         do {
-            let pngData = try await HubAPI.shared.mattingExportPNG(
-                settings: settings,
-                sessionId: sid,
-                assetId: asset.id,
-                name: asset.displayName,
-                bgColor: bg
-            )
+            let pngData: Data
+            if isOpenList {
+                pngData = try await OpenListAPI.shared.mattingExportPNG(
+                    settings: settings,
+                    sessionId: sid,
+                    fileId: asset.id,
+                    name: asset.displayName,
+                    bgColor: bg
+                )
+            } else {
+                pngData = try await HubAPI.shared.mattingExportPNG(
+                    settings: settings,
+                    sessionId: sid,
+                    assetId: asset.id,
+                    name: asset.displayName,
+                    bgColor: bg
+                )
+            }
             let url = try OriginalFileHelper.writeTempFile(data: pngData, suggestedName: exportFilename, mime: "image/png")
             sharePayload = SharePayload(fileURL: url)
             statusText = "已准备 PNG 分享"
@@ -1195,16 +1252,30 @@ struct PhotoMattingSheet: View {
         guard let sid = sessionId, !isBusy else { return }
         isBusy = true
         let bg = effectiveExportBgHex
-        statusText = replaceOriginal ? "正在替换 Immich 原图…" : "正在存为新图到 Immich…"
+        statusText = replaceOriginal
+            ? (isOpenList ? "正在替换网盘原图…" : "正在替换 Immich 原图…")
+            : (isOpenList ? "正在另存为网盘新图…" : "正在存为新图到 Immich…")
         do {
-            let res = try await HubAPI.shared.mattingSaveToImmich(
-                settings: settings,
-                sessionId: sid,
-                assetId: asset.id,
-                name: asset.displayName,
-                replaceOriginal: replaceOriginal,
-                bgColor: bg
-            )
+            let res: MattingSaveResponse
+            if isOpenList {
+                res = try await OpenListAPI.shared.mattingSave(
+                    settings: settings,
+                    sessionId: sid,
+                    fileId: asset.id,
+                    name: asset.displayName,
+                    replaceOriginal: replaceOriginal,
+                    bgColor: bg
+                )
+            } else {
+                res = try await HubAPI.shared.mattingSaveToImmich(
+                    settings: settings,
+                    sessionId: sid,
+                    assetId: asset.id,
+                    name: asset.displayName,
+                    replaceOriginal: replaceOriginal,
+                    bgColor: bg
+                )
+            }
             Haptics.success()
             if let nid = res.new_id, !nid.isEmpty {
                 onSavedToImmich?(asset.id, nid, res.filename, replaceOriginal)

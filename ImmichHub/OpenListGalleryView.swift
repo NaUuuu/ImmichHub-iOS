@@ -1,0 +1,1904 @@
+import SwiftUI
+import UIKit
+
+// MARK: - OpenList Async Image Tile
+
+struct OpenListAsyncImage: View {
+    let fileId: String
+    let mode: String // "thumb" | "preview" | "original"
+    var reloadToken: Int = 0
+    var contentMode: ContentMode = .fill
+
+    @EnvironmentObject var settings: HubSettings
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        ZStack {
+            if let img = image {
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+                    .transition(.opacity.animation(.easeOut(duration: 0.18)))
+            } else if failed {
+                ZStack {
+                    Color.white.opacity(0.05)
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(.white.opacity(0.45))
+                }
+                .onTapGesture {
+                    failed = false
+                    Task { await load() }
+                }
+            } else {
+                ZStack {
+                    Color.white.opacity(0.06)
+                    ProgressView()
+                        .tint(.white.opacity(0.4))
+                        .scaleEffect(0.75)
+                }
+            }
+        }
+        .task(id: "\(fileId)|\(mode)|\(reloadToken)|\(settings.olActiveURL)") {
+            await load()
+        }
+    }
+
+    private func load() async {
+        failed = false
+        for attempt in 0..<2 {
+            do {
+                let img = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: mode)
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    self.image = img
+                    self.failed = false
+                }
+                return
+            } catch {
+                if Task.isCancelled { return }
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                } else {
+                    await MainActor.run { self.failed = true }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - OpenList Main Space View (Random Screening + Virtual Trash)
+
+enum OpenListSubTab: String {
+    case random
+    case trash
+}
+
+struct OpenListSpaceView: View {
+    @EnvironmentObject var settings: HubSettings
+    let onOpenSettings: () -> Void
+
+    @State private var subTab: OpenListSubTab = .random
+    @State private var randomItems: [OpenListItem] = []
+    @State private var isLoadingRandom = false
+    @State private var trashItems: [OpenListTrashItem] = []
+    @State private var trashTotal = 0
+    @State private var trashSelectMode = false
+    @State private var selectedTrashIds: Set<String> = []
+    @State private var pendingFavs = 0
+    @State private var indexedCount = 0
+    @State private var folders: [String] = []
+    @State private var scanProgress: OpenListScanProgress?
+    @State private var scanPollTask: Task<Void, Never>?
+
+    @State private var refreshToken = 0
+    @State private var errorMessage: String?
+    @State private var toastMessage: String?
+
+    @State private var viewerOpen = false
+    @State private var viewerIsTrash = false
+    @State private var viewerIndex = 0
+
+    @State private var showFolderPicker = false
+    @State private var showFavoritesSheet = false
+    @State private var showEmptyTrashAlert = false
+    @State private var showPurgeSelectedAlert = false
+
+    private var gridColumns: [GridItem] {
+        let count = max(2, min(4, settings.gridColumns))
+        return Array(repeating: GridItem(.flexible(), spacing: 8), count: count)
+    }
+
+    var body: some View {
+        ZStack {
+            if subTab == .random {
+                randomGridView
+            } else {
+                trashGridView
+            }
+
+            // Top Blur Shield
+            VStack(spacing: 0) {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.78), location: 0.0),
+                        .init(color: .black.opacity(0.32), location: 0.55),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 122)
+                .allowsHitTesting(false)
+                Spacer()
+            }
+            .ignoresSafeArea(edges: .top)
+
+            // Floating HUD
+            VStack(spacing: 0) {
+                topBar
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6)
+
+                if let scan = scanProgress, scan.scanning == true {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(.white).scaleEffect(0.75)
+                        Text("正在扫描 \(scan.current_folder ?? "网盘") · 已发现 \(scan.found_images ?? 0) 张")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .liquidGlassCapsule(tint: Color.blue.opacity(0.28))
+                    .padding(.top, 8)
+                }
+
+                Spacer()
+
+                if let msg = toastMessage {
+                    Text(msg)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule()
+                        .padding(.bottom, subTab == .trash && trashSelectMode ? 12 : 76)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if subTab == .trash && (trashSelectMode || !selectedTrashIds.isEmpty) {
+                    trashActionDock
+                        .padding(.bottom, 74)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+        }
+        .task {
+            NetworkRouteManager.shared.setOLRouteChangedCallback {
+                Task { await refreshAll() }
+            }
+            await NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
+            await refreshAll()
+        }
+        .onDisappear {
+            scanPollTask?.cancel()
+        }
+        .fullScreenCover(isPresented: $viewerOpen) {
+            OpenListViewerView(
+                items: viewerIsTrash ? Binding(
+                    get: { trashItems.map { $0.toFileItem() } },
+                    set: { _ in }
+                ) : $randomItems,
+                currentIndex: $viewerIndex,
+                isTrashMode: viewerIsTrash,
+                trashCount: trashTotal,
+                pendingFavorites: pendingFavs,
+                onClose: { viewerOpen = false },
+                onOpenTrash: {
+                    viewerOpen = false
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        subTab = .trash
+                    }
+                    Task { await loadTrash() }
+                },
+                onOpenFavorites: {
+                    viewerOpen = false
+                    showFavoritesSheet = true
+                },
+                onRefresh: { Task { await loadRandom() } },
+                onDelete: { item in deleteRandomItem(item) },
+                onFavorite: { item in favoriteRandomItem(item) },
+                onRestore: { item in Task { await restoreTrash(ids: [item.id]) } },
+                onPermDelete: { item in Task { await purgeTrash(ids: [item.id], all: false) } },
+                onItemReplaced: { oldId, newItem in
+                    replaceItem(oldId: oldId, newItem: newItem)
+                },
+                onItemInserted: { afterIdx, newItem in
+                    let pos = min(afterIdx + 1, randomItems.count)
+                    randomItems.insert(newItem, at: pos)
+                    refreshToken += 1
+                    return pos
+                }
+            )
+            .environmentObject(settings)
+        }
+        .sheet(isPresented: $showFolderPicker) {
+            OpenListFolderPickerSheet(initialSelected: folders) { newFolders in
+                Task {
+                    do {
+                        _ = try await OpenListAPI.shared.setFolders(settings: settings, folders: newFolders, scan: true)
+                        await MainActor.run { showToast("已保存目录，后台开始建立索引") }
+                        await refreshHealth()
+                        startScanPollerIfNeeded()
+                    } catch {
+                        await MainActor.run { showToast("保存目录失败: \(error.localizedDescription)") }
+                    }
+                }
+            }
+            .environmentObject(settings)
+        }
+        .sheet(isPresented: $showFavoritesSheet) {
+            OpenListFavoritesSheet {
+                Task { await refreshHealth() }
+            }
+            .environmentObject(settings)
+        }
+        .alert("立即彻底删除全部暂存图片？", isPresented: $showEmptyTrashAlert) {
+            Button("取消", role: .cancel) {}
+            Button("彻底删除", role: .destructive) {
+                Task { await purgeTrash(ids: [], all: true) }
+            }
+        } message: {
+            Text("将立刻从网盘永久删除暂存回收站中的全部 \(trashTotal) 张图片，无法恢复。")
+        }
+        .alert("彻底删除所选图片？", isPresented: $showPurgeSelectedAlert) {
+            Button("取消", role: .cancel) {}
+            Button("彻底删除", role: .destructive) {
+                let ids = Array(selectedTrashIds)
+                Task { await purgeTrash(ids: ids, all: false) }
+            }
+        } message: {
+            Text("将立刻从网盘永久删除选中的 \(selectedTrashIds.count) 张图片，无法恢复。")
+        }
+    }
+
+    // MARK: - Top Bar
+    private var topBar: some View {
+        HStack(spacing: 6) {
+            // Left: Sub-tab Pill (筛选 / 回收站)
+            HStack(spacing: 2) {
+                subTabButton(title: "网盘", count: randomItems.count, tab: .random)
+                subTabButton(title: "回收", count: trashTotal, tab: .trash)
+            }
+            .padding(3)
+            .liquidGlassCapsule()
+
+            Spacer(minLength: 2)
+
+            // Quick route switch menu pill (Auto / LAN / VPS)
+            Menu {
+                ForEach(OpenListRoutePreference.allCases) { pref in
+                    Button {
+                        Haptics.light()
+                        settings.olRoutePreference = pref
+                        Task {
+                            await NetworkRouteManager.shared.resolveOpenListRoute(settings: settings, force: true)
+                            await refreshAll()
+                        }
+                    } label: {
+                        HStack {
+                            Text(pref.title)
+                            if settings.olRoutePreference == pref {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    Haptics.light()
+                    showFolderPicker = true
+                } label: {
+                    Label("选择网盘文件夹 (\(folders.count))", systemImage: "folder.badge.plus")
+                }
+                Button {
+                    Task {
+                        try? await OpenListAPI.shared.triggerScan(settings: settings, refresh: false)
+                        await MainActor.run { showToast("已开始后台刷新网盘索引") }
+                        await refreshHealth()
+                        startScanPollerIfNeeded()
+                    }
+                } label: {
+                    Label("重新扫描索引 (\(indexedCount))", systemImage: "arrow.triangle.2.circlepath")
+                }
+                Button {
+                    Haptics.light()
+                    showFavoritesSheet = true
+                } label: {
+                    Label(pendingFavs > 0 ? "收藏上传队列 (\(pendingFavs) 待传)" : "查看收藏上传队列", systemImage: "star.circle")
+                }
+                Divider()
+                Menu("回收站自动彻底删除时间") {
+                    ForEach([5, 15, 30, 60, 180], id: \.self) { mins in
+                        Button {
+                            Task {
+                                try? await OpenListAPI.shared.setTrashTTL(settings: settings, minutes: mins)
+                                await MainActor.run {
+                                    settings.olTrashTTLMinutes = mins
+                                    showToast("回收站超时已设为 \(mins) 分钟")
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Text("\(mins) 分钟后彻底删除")
+                                if settings.olTrashTTLMinutes == mins {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(olRouteColor)
+                        .frame(width: 7, height: 7)
+                    Text(olRouteShortLabel)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    if pendingFavs > 0 {
+                        Text("↑\(pendingFavs)")
+                            .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                            .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.04))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 40)
+                .contentShape(Capsule())
+                .liquidGlassCapsule()
+            }
+
+            if subTab == .random {
+                Button {
+                    Haptics.light()
+                    Task { await loadRandom() }
+                } label: {
+                    ZStack {
+                        if isLoadingRandom {
+                            ProgressView().tint(.white).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                    }
+                    .foregroundColor(.white)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Circle())
+                    .liquidGlassCircle()
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+                .disabled(isLoadingRandom)
+            } else {
+                Button {
+                    Haptics.light()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                        trashSelectMode.toggle()
+                        if !trashSelectMode { selectedTrashIds.removeAll() }
+                    }
+                } label: {
+                    Text(trashSelectMode ? "完成" : "多选")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .frame(height: 40)
+                        .contentShape(Capsule())
+                        .liquidGlassCapsule()
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+
+                Button {
+                    Haptics.medium()
+                    showEmptyTrashAlert = true
+                } label: {
+                    Image(systemName: "trash.slash")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
+                        .liquidGlassCircle()
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+            }
+
+            Button {
+                Haptics.light()
+                onOpenSettings()
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Circle())
+                    .liquidGlassCircle()
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+        }
+    }
+
+    private var olRouteColor: Color {
+        switch settings.olActiveRoute {
+        case .lan: return Color(red: 0.19, green: 0.82, blue: 0.35)
+        case .vps: return Color(red: 0.04, green: 0.52, blue: 1.0)
+        case .discovering: return .orange
+        case .offline: return Color(red: 1.0, green: 0.27, blue: 0.23)
+        }
+    }
+
+    private var olRouteShortLabel: String {
+        switch settings.olActiveRoute {
+        case .lan: return "局域网"
+        case .vps: return "VPS"
+        case .discovering: return "检测中"
+        case .offline: return "离线"
+        }
+    }
+
+    private func subTabButton(title: String, count: Int, tab: OpenListSubTab) -> some View {
+        Button {
+            Haptics.light()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                subTab = tab
+            }
+            if tab == .trash {
+                Task { await loadTrash() }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                Text("\(count)")
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.white.opacity(subTab == tab ? 0.24 : 0.10), in: Capsule())
+            }
+            .foregroundColor(subTab == tab ? .white : .white.opacity(0.62))
+            .padding(.horizontal, 9)
+            .frame(height: 32)
+            .background(
+                subTab == tab ? AnyShapeStyle(.white.opacity(0.22)) : AnyShapeStyle(.clear),
+                in: Capsule()
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(LiquidPressButtonStyle(scale: 0.95))
+    }
+
+    // MARK: - Random Grid
+    private var randomGridView: some View {
+        ScrollView {
+            if let err = errorMessage, randomItems.isEmpty {
+                VStack(spacing: 16) {
+                    Image(systemName: "icloud.slash")
+                        .font(.system(size: 40, weight: .light))
+                        .foregroundColor(.orange)
+                    Text(err)
+                        .font(.subheadline)
+                        .foregroundColor(.white.opacity(0.76))
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 12) {
+                        Button("重新检测") {
+                            Task {
+                                await NetworkRouteManager.shared.resolveOpenListRoute(settings: settings, force: true)
+                                await refreshAll()
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule(tint: .blue.opacity(0.35))
+                        .buttonStyle(LiquidPressButtonStyle())
+
+                        Button("设置") { onOpenSettings() }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .liquidGlassCapsule()
+                            .buttonStyle(LiquidPressButtonStyle())
+                    }
+                }
+                .padding(.top, 140)
+                .padding(.horizontal, 28)
+            } else if randomItems.isEmpty && !isLoadingRandom {
+                VStack(spacing: 16) {
+                    Image(systemName: "folder.badge.questionmark")
+                        .font(.system(size: 42, weight: .light))
+                        .foregroundColor(.white.opacity(0.45))
+                    Text(indexedCount == 0 ? "尚未选择网盘图片文件夹" : "当前批次已筛选完毕")
+                        .font(.headline)
+                        .foregroundColor(.white.opacity(0.85))
+                    Text(indexedCount == 0 ? "选择 123 网盘中的图片目录（推荐 /123pan/...），建好索引后即可极速纯随机筛选" : "轻点下方按钮抽取下一批随机图片")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.55))
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 12) {
+                        Button("选择文件夹") {
+                            Haptics.light()
+                            showFolderPicker = true
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule(tint: .blue.opacity(0.35))
+                        .buttonStyle(LiquidPressButtonStyle())
+
+                        if indexedCount > 0 {
+                            Button("抽取下一批") {
+                                Task { await loadRandom() }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .liquidGlassCapsule(tint: .green.opacity(0.35))
+                            .buttonStyle(LiquidPressButtonStyle())
+                        }
+                    }
+                }
+                .padding(.top, 140)
+                .padding(.horizontal, 30)
+            } else {
+                LazyVGrid(columns: gridColumns, spacing: 8) {
+                    ForEach(Array(randomItems.enumerated()), id: \.element.id) { idx, item in
+                        Color.clear
+                            .aspectRatio(1, contentMode: .fit)
+                            .overlay(
+                                OpenListAsyncImage(fileId: item.id, mode: "thumb", reloadToken: refreshToken, contentMode: .fill)
+                                    .allowsHitTesting(false)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(.white.opacity(0.08), lineWidth: 0.7)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .onTapGesture {
+                                Haptics.light()
+                                viewerIsTrash = false
+                                viewerIndex = idx
+                                viewerOpen = true
+                            }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 64)
+                .padding(.bottom, 96)
+            }
+        }
+        .refreshable {
+            await NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
+            await refreshAll()
+        }
+    }
+
+    // MARK: - Virtual Trash Grid
+    private var trashGridView: some View {
+        ScrollView {
+            if trashItems.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 42, weight: .light))
+                        .foregroundColor(.white.opacity(0.35))
+                    Text("网盘暂存回收站为空")
+                        .font(.headline)
+                        .foregroundColor(.white.opacity(0.6))
+                    Text("删除的图片会在此暂存 \(settings.olTrashTTLMinutes) 分钟防误删，超时未恢复自动彻底删除")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.42))
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.top, 150)
+                .padding(.horizontal, 30)
+            } else {
+                LazyVGrid(columns: gridColumns, spacing: 8) {
+                    ForEach(Array(trashItems.enumerated()), id: \.element.id) { idx, item in
+                        let selected = selectedTrashIds.contains(item.id)
+                        Color.clear
+                            .aspectRatio(1, contentMode: .fit)
+                            .overlay(
+                                OpenListAsyncImage(fileId: item.id, mode: "thumb", reloadToken: refreshToken, contentMode: .fill)
+                                    .allowsHitTesting(false)
+                            )
+                            .overlay(alignment: .bottomLeading) {
+                                Text(item.remainingBadge)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.65), in: Capsule())
+                                    .padding(6)
+                            }
+                            .overlay(alignment: .topTrailing) {
+                                if trashSelectMode {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 22))
+                                        .foregroundStyle(selected ? .white : .white.opacity(0.7), selected ? Color.blue : Color.black.opacity(0.45))
+                                        .padding(7)
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(selected ? Color.blue : .white.opacity(0.08), lineWidth: selected ? 2.5 : 0.7)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .onTapGesture {
+                                Haptics.light()
+                                if trashSelectMode {
+                                    if selected { selectedTrashIds.remove(item.id) }
+                                    else { selectedTrashIds.insert(item.id) }
+                                } else {
+                                    viewerIsTrash = true
+                                    viewerIndex = idx
+                                    viewerOpen = true
+                                }
+                            }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 64)
+                .padding(.bottom, 140)
+            }
+        }
+        .refreshable {
+            await loadTrash()
+        }
+    }
+
+    private var trashActionDock: some View {
+        HStack(spacing: 4) {
+            Button {
+                Haptics.light()
+                if selectedTrashIds.count == trashItems.count {
+                    selectedTrashIds.removeAll()
+                } else {
+                    selectedTrashIds = Set(trashItems.map { $0.id })
+                }
+            } label: {
+                Text(selectedTrashIds.count == trashItems.count ? "全不选" : "全选")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .frame(height: 46)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+
+            GlassDivider()
+
+            Button {
+                let ids = Array(selectedTrashIds)
+                guard !ids.isEmpty else { return }
+                Task { await restoreTrash(ids: ids) }
+            } label: {
+                Label("恢复 (\(selectedTrashIds.count))", systemImage: "arrow.uturn.backward")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                    .padding(.horizontal, 14)
+                    .frame(height: 46)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(selectedTrashIds.isEmpty)
+
+            GlassDivider()
+
+            Button {
+                guard !selectedTrashIds.isEmpty else { return }
+                showPurgeSelectedAlert = true
+            } label: {
+                Label("彻底删", systemImage: "trash.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                    .padding(.horizontal, 14)
+                    .frame(height: 46)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(selectedTrashIds.isEmpty)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 54)
+        .liquidGlassCapsule()
+    }
+
+    // MARK: - Actions
+
+    private func refreshAll() async {
+        await refreshHealth()
+        if subTab == .trash {
+            await loadTrash()
+        } else {
+            await loadRandom()
+        }
+        startScanPollerIfNeeded()
+    }
+
+    private func refreshHealth() async {
+        guard !settings.olNormalizedBaseURL.isEmpty else {
+            await MainActor.run {
+                errorMessage = "未配置 OpenList 服务地址（局域网自动发现或填写 VPS 地址）"
+            }
+            return
+        }
+        do {
+            let h = try await OpenListAPI.shared.health(settings: settings)
+            await MainActor.run {
+                trashTotal = h.trash_count ?? 0
+                pendingFavs = h.pending_favorites ?? 0
+                indexedCount = h.indexed_count ?? 0
+                folders = h.folders ?? []
+                scanProgress = h.scan
+                if let ttl = h.trash_ttl_minutes, ttl >= 1 {
+                    settings.olTrashTTLMinutes = ttl
+                }
+                settings.olMattingAvailable = settings.isOpenListLAN && (h.matting_available ?? true)
+                errorMessage = nil
+            }
+        } catch {
+            await MainActor.run {
+                errorMessage = "连接网盘服务失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func startScanPollerIfNeeded() {
+        guard scanProgress?.scanning == true else { return }
+        scanPollTask?.cancel()
+        scanPollTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                await refreshHealth()
+                if scanProgress?.scanning != true {
+                    if randomItems.isEmpty && indexedCount > 0 {
+                        await loadRandom()
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    private func loadRandom() async {
+        guard !settings.olNormalizedBaseURL.isEmpty else {
+            await MainActor.run { errorMessage = "请先在设置中配置 VPS 网盘地址或连接家庭局域网" }
+            return
+        }
+        await MainActor.run { isLoadingRandom = true; errorMessage = nil }
+        do {
+            let list = try await OpenListAPI.shared.fetchRandom(settings: settings, count: settings.randomCount)
+            await MainActor.run {
+                randomItems = list
+                isLoadingRandom = false
+                refreshToken += 1
+            }
+        } catch {
+            await MainActor.run {
+                isLoadingRandom = false
+                errorMessage = "加载网盘随机图失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadTrash() async {
+        do {
+            let resp = try await OpenListAPI.shared.fetchTrash(settings: settings)
+            await MainActor.run {
+                trashItems = resp.items ?? []
+                trashTotal = resp.total ?? trashItems.count
+                if let ttl = resp.trash_ttl_minutes, ttl >= 1 {
+                    settings.olTrashTTLMinutes = ttl
+                }
+            }
+        } catch {
+            await MainActor.run { showToast("加载回收站失败: \(error.localizedDescription)") }
+        }
+    }
+
+    private func deleteRandomItem(_ item: OpenListItem) {
+        randomItems.removeAll { $0.id == item.id }
+        if viewerOpen && !viewerIsTrash {
+            if randomItems.isEmpty { viewerOpen = false }
+            else if viewerIndex >= randomItems.count { viewerIndex = randomItems.count - 1 }
+        }
+        Task {
+            do {
+                let res = try await OpenListAPI.shared.softDelete(settings: settings, ids: [item.id])
+                await MainActor.run {
+                    trashTotal = res.trash_count ?? (trashTotal + 1)
+                    showToast("已暂存回收站（\(res.trash_ttl_minutes ?? settings.olTrashTTLMinutes) 分钟后彻底删）")
+                }
+            } catch {
+                await MainActor.run { showToast("删除失败: \(error.localizedDescription)") }
+            }
+        }
+    }
+
+    private func favoriteRandomItem(_ item: OpenListItem) {
+        randomItems.removeAll { $0.id == item.id }
+        if viewerOpen && !viewerIsTrash {
+            if randomItems.isEmpty { viewerOpen = false }
+            else if viewerIndex >= randomItems.count { viewerIndex = randomItems.count - 1 }
+        }
+        Task {
+            do {
+                let pend = try await OpenListAPI.shared.favorite(settings: settings, id: item.id)
+                await MainActor.run {
+                    pendingFavs = pend
+                    Haptics.success()
+                    showToast(settings.isOpenListVPS ? "已收藏：后台传回 Immich 并删原图" : "已收藏：正上传本地 Immich 并删原图")
+                }
+            } catch {
+                await MainActor.run { showToast("收藏失败: \(error.localizedDescription)") }
+            }
+        }
+    }
+
+    private func restoreTrash(ids: [String]) async {
+        do {
+            let res = try await OpenListAPI.shared.restoreTrash(settings: settings, ids: ids)
+            await MainActor.run {
+                let restored = res.items ?? []
+                if !restored.isEmpty {
+                    let idSet = Set(restored.map { $0.id })
+                    randomItems = restored + randomItems.filter { !idSet.contains($0.id) }
+                }
+                trashItems.removeAll { ids.contains($0.id) }
+                selectedTrashIds.subtract(ids)
+                trashTotal = res.trash_count ?? trashItems.count
+                if viewerOpen && viewerIsTrash {
+                    if trashItems.isEmpty { viewerOpen = false }
+                    else if viewerIndex >= trashItems.count { viewerIndex = trashItems.count - 1 }
+                }
+                Haptics.success()
+                showToast("已恢复到网盘随机列表最前面")
+            }
+        } catch {
+            await MainActor.run { showToast("恢复失败: \(error.localizedDescription)") }
+        }
+    }
+
+    private func purgeTrash(ids: [String], all: Bool) async {
+        do {
+            let res = try await OpenListAPI.shared.purgeTrash(settings: settings, ids: ids, all: all)
+            await MainActor.run {
+                if all {
+                    trashItems.removeAll()
+                    selectedTrashIds.removeAll()
+                    trashSelectMode = false
+                } else {
+                    trashItems.removeAll { ids.contains($0.id) }
+                    selectedTrashIds.subtract(ids)
+                }
+                trashTotal = res.trash_count ?? trashItems.count
+                if viewerOpen && viewerIsTrash {
+                    if trashItems.isEmpty { viewerOpen = false }
+                    else if viewerIndex >= trashItems.count { viewerIndex = trashItems.count - 1 }
+                }
+                Haptics.success()
+                showToast("已彻底删除 \(res.count ?? 0) 张网盘文件")
+            }
+        } catch {
+            await MainActor.run { showToast("彻底删除失败: \(error.localizedDescription)") }
+        }
+    }
+
+    private func replaceItem(oldId: String, newItem: OpenListItem) {
+        if let idx = randomItems.firstIndex(where: { $0.id == oldId }) {
+            randomItems[idx] = newItem
+        }
+        refreshToken += 1
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { toastMessage = text }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            await MainActor.run {
+                if toastMessage == text { withAnimation { toastMessage = nil } }
+            }
+        }
+    }
+}
+
+// MARK: - High-Speed OpenList Photo Screening Viewer (Zoom + OCR + Crop + LAN GPU Matting + Instant Delete / Favorite)
+
+struct OpenListViewerView: View {
+    @Binding var items: [OpenListItem]
+    @Binding var currentIndex: Int
+    let isTrashMode: Bool
+    let trashCount: Int
+    let pendingFavorites: Int
+    let onClose: () -> Void
+    let onOpenTrash: () -> Void
+    let onOpenFavorites: () -> Void
+    let onRefresh: () -> Void
+    let onDelete: (OpenListItem) -> Void
+    let onFavorite: (OpenListItem) -> Void
+    let onRestore: (OpenListItem) -> Void
+    let onPermDelete: (OpenListItem) -> Void
+    let onItemReplaced: (String, OpenListItem) -> Void
+    let onItemInserted: (Int, OpenListItem) -> Int
+
+    @EnvironmentObject var settings: HubSettings
+
+    @State private var loadedImage: UIImage?
+    @State private var ambientImage: UIImage?
+    @State private var loadFailed = false
+    @State private var reloadNonce = 0
+    @State private var isLoadingOriginal = false
+    @State private var isShowingOriginal = false
+    @State private var isBusyAction = false
+    @State private var visualRotation: Double = 0
+    @State private var toastText: String?
+    @State private var showHUD = true
+
+    // Apple VisionKit Live Text OCR
+    @State private var recognizedText = ""
+    @State private var highlightLiveText = false
+    @State private var showOCRTextSheet = false
+
+    @State private var sharePayload: SharePayload?
+    @State private var showEditor = false
+    @State private var editorSourceImage: UIImage?
+    @State private var showMatting = false
+    @State private var showPermDeleteAlert = false
+
+    private var currentItem: OpenListItem? {
+        guard currentIndex >= 0 && currentIndex < items.count else { return nil }
+        return items[currentIndex]
+    }
+
+    var body: some View {
+        ZStack {
+            // Layer 1: Ambient Blurred Background
+            GeometryReader { full in
+                ZStack {
+                    Color.black
+                    if let img = ambientImage ?? loadedImage {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: full.size.width * 1.24, height: full.size.height * 1.24)
+                            .position(x: full.size.width * 0.5, y: full.size.height * 0.5)
+                            .blur(radius: 52)
+                            .saturation(1.45)
+                            .opacity(0.62)
+                    }
+                    Color.black.opacity(0.24)
+                }
+                .frame(width: full.size.width, height: full.size.height)
+                .clipped()
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+
+            // Layer 2: Zoomable Canvas + Live Text OCR
+            ZStack {
+                ZoomablePhotoView(
+                    image: loadedImage,
+                    assetKey: currentItem?.id ?? "",
+                    visualRotation: visualRotation,
+                    highlightLiveText: highlightLiveText,
+                    onLiveTextAnalyzed: { text in
+                        withAnimation(.easeInOut(duration: 0.2)) { recognizedText = text }
+                    },
+                    onSingleTap: {
+                        withAnimation(.easeInOut(duration: 0.2)) { showHUD.toggle() }
+                    },
+                    onSwipeLeft: {
+                        if currentIndex < items.count - 1 {
+                            Haptics.light()
+                            currentIndex += 1
+                        }
+                    },
+                    onSwipeRight: {
+                        if currentIndex > 0 {
+                            Haptics.light()
+                            currentIndex -= 1
+                        }
+                    },
+                    onSwipeDown: {
+                        Haptics.light()
+                        onClose()
+                    }
+                )
+                .ignoresSafeArea()
+
+                if loadedImage == nil && !loadFailed {
+                    ProgressView().tint(.white).scaleEffect(1.25)
+                } else if loadFailed && loadedImage == nil {
+                    Button {
+                        Haptics.light()
+                        reloadNonce += 1
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 15, weight: .semibold))
+                            Text("图片加载失败，轻点重试").font(.system(size: 14, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                        .contentShape(Capsule())
+                        .liquidGlassCapsule()
+                    }
+                    .buttonStyle(LiquidPressButtonStyle())
+                }
+            }
+
+            // Layer 3: Floating HUD
+            VStack(spacing: 0) {
+                if showHUD {
+                    topBar
+                        .padding(.horizontal, 14)
+                        .padding(.top, 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                Spacer()
+
+                if let msg = toastText {
+                    Text(msg)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule()
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if showHUD {
+                    bottomDock
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .statusBarHidden(!showHUD)
+        .task(id: "\(currentItem?.id ?? "")|\(reloadNonce)|\(settings.olActiveURL)") {
+            await loadCurrentPhoto()
+        }
+        .sheet(item: $sharePayload) { payload in
+            ActivityView(activityItems: [payload.fileURL])
+        }
+        .sheet(isPresented: $showOCRTextSheet) {
+            NavigationStack {
+                ScrollView {
+                    Text(recognizedText)
+                        .textSelection(.enabled)
+                        .font(.system(size: 15))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                }
+                .navigationTitle("图中识别文字")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showOCRTextSheet = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("复制全部") {
+                            UIPasteboard.general.string = recognizedText
+                            Haptics.success()
+                            showOCRTextSheet = false
+                            showToast("已复制全部文字")
+                        }
+                    }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
+        .fullScreenCover(isPresented: $showEditor) {
+            if let img = editorSourceImage, let item = currentItem {
+                PhotoEditorSheet(sourceImage: img, assetName: item.displayName) { data, saveAsNew, isPNG in
+                    await saveEditedResult(item: item, data: data, saveAsNew: saveAsNew, isPNG: isPNG)
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $showMatting) {
+            if let item = currentItem {
+                PhotoMattingSheet(
+                    asset: AssetItem(id: item.id, name: item.displayName),
+                    initialPreview: loadedImage,
+                    isOpenList: true,
+                    onSavedToImmich: { oldId, newId, filename, replaced in
+                        let newName = filename ?? item.displayName
+                        let dir = (item.path as NSString).deletingLastPathComponent
+                        let newPath = (dir as NSString).appendingPathComponent(newName)
+                        let updated = OpenListItem(id: newId, path: newPath, folder: item.folder, name: newName, size: item.size, modified: nil)
+                        OpenListAPI.shared.bumpCacheBuster(for: oldId)
+                        OpenListAPI.shared.bumpCacheBuster(for: newId)
+                        if replaced {
+                            onItemReplaced(oldId, updated)
+                            reloadNonce += 1
+                            showToast("去背 PNG 已替换网盘原图")
+                        } else {
+                            let newIdx = onItemInserted(currentIndex, updated)
+                            currentIndex = newIdx
+                            reloadNonce += 1
+                            showToast("去背 PNG 已另存到网盘，已进入新图浏览")
+                        }
+                    }
+                )
+                .environmentObject(settings)
+            }
+        }
+        .alert("彻底删除网盘原文件？", isPresented: $showPermDeleteAlert) {
+            Button("取消", role: .cancel) {}
+            Button("彻底删除", role: .destructive) {
+                if let item = currentItem { onPermDelete(item) }
+            }
+        } message: {
+            Text("将立刻从网盘删除此文件，无法恢复。")
+        }
+    }
+
+    // MARK: - Top Bar
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                Haptics.light()
+                onClose()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                    .liquidGlassCircle()
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+
+            HStack(spacing: 6) {
+                Text("\(min(currentIndex + 1, max(1, items.count))) / \(items.count)")
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundColor(.white)
+                    .fixedSize()
+                Text("·").foregroundColor(.white.opacity(0.32))
+                Text(currentItem?.displayName ?? "")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.white.opacity(0.78))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if isLoadingOriginal {
+                    ProgressView().tint(.white).scaleEffect(0.62)
+                } else if isShowingOriginal {
+                    Text("原图")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.22), in: Capsule())
+                        .fixedSize()
+                } else if settings.isOpenListVPS {
+                    Button {
+                        Haptics.light()
+                        Task { await loadOriginalOnDemand() }
+                    } label: {
+                        Text("缩略图")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.24), in: Capsule())
+                            .contentShape(Capsule())
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 13)
+            .frame(height: 44)
+            .frame(maxWidth: .infinity)
+            .liquidGlassCapsule()
+
+            if !recognizedText.isEmpty {
+                Button {
+                    Haptics.light()
+                    highlightLiveText.toggle()
+                    showToast(highlightLiveText ? "已高亮图中文字，长按即可复制" : "已取消文字高亮")
+                } label: {
+                    Image(systemName: "text.viewfinder")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(highlightLiveText ? Color(red: 1.0, green: 0.84, blue: 0.04) : .white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                        .liquidGlassCircle(tint: highlightLiveText ? Color.yellow.opacity(0.24) : .clear)
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+            }
+
+            Button {
+                Task { await shareOriginal() }
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                    .liquidGlassCircle()
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(isBusyAction)
+
+            Menu {
+                if !isTrashMode {
+                    if settings.isOpenListLAN {
+                        Button {
+                            Haptics.light()
+                            showMatting = true
+                        } label: {
+                            Label("AI 智能去背 (电脑 GPU)", systemImage: "wand.and.stars")
+                        }
+                    }
+
+                    Button {
+                        Task { await openEditor() }
+                    } label: {
+                        Label("裁剪与翻转编辑", systemImage: "crop")
+                    }
+
+                    Button {
+                        Haptics.light()
+                        onOpenTrash()
+                    } label: {
+                        Label(trashCount > 0 ? "暂存回收站 (\(trashCount))" : "暂存回收站", systemImage: "clock.arrow.circlepath")
+                    }
+
+                    Button {
+                        Haptics.light()
+                        onOpenFavorites()
+                    } label: {
+                        Label(pendingFavorites > 0 ? "收藏队列 (\(pendingFavorites) 待传)" : "查看收藏队列", systemImage: "star.circle")
+                    }
+
+                    Button {
+                        Haptics.light()
+                        onRefresh()
+                    } label: {
+                        Label("换一批随机图", systemImage: "shuffle")
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    Task { await saveOriginalToPhotos() }
+                } label: {
+                    Label("保存原图到相册", systemImage: "arrow.down.to.line")
+                }
+
+                if !recognizedText.isEmpty {
+                    Divider()
+                    Button {
+                        Haptics.success()
+                        UIPasteboard.general.string = recognizedText
+                        showToast("已复制图中全部识别文字")
+                    } label: {
+                        Label("复制全部识别文字", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        Haptics.light()
+                        showOCRTextSheet = true
+                    } label: {
+                        Label("查看 / 选取识别结果", systemImage: "text.alignleft")
+                    }
+                }
+
+                if settings.isOpenListVPS && !isShowingOriginal {
+                    Divider()
+                    Button {
+                        Task { await loadOriginalOnDemand() }
+                    } label: {
+                        Label("手动加载无损原图", systemImage: "photo.badge.arrow.down")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+                    .liquidGlassCircle()
+            }
+        }
+    }
+
+    // MARK: - Bottom Screening Dock (Optimized for High-Speed Delete & Favorite!)
+    @ViewBuilder
+    private var bottomDock: some View {
+        if isTrashMode {
+            HStack(spacing: 4) {
+                Button {
+                    Haptics.medium()
+                    if let it = currentItem { onRestore(it) }
+                } label: {
+                    Label("恢复此图", systemImage: "arrow.uturn.backward.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                        .padding(.horizontal, 22)
+                        .frame(height: 52)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+
+                GlassDivider()
+
+                Button {
+                    Haptics.medium()
+                    showPermDeleteAlert = true
+                } label: {
+                    Label("彻底删除", systemImage: "trash.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                        .padding(.horizontal, 22)
+                        .frame(height: 52)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 62)
+            .liquidGlassCapsule()
+        } else {
+            HStack(spacing: 4) {
+                // Wide 1-Tap Instant Delete -> Virtual Trash (Zero Popup!)
+                Button {
+                    Haptics.medium()
+                    if let it = currentItem { onDelete(it) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "trash.fill")
+                            .font(.system(size: 16.5, weight: .semibold))
+                        Text("删除")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                    .frame(minWidth: 96, minHeight: 52)
+                    .background(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.15), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
+
+                GlassDivider()
+
+                Button {
+                    Task { await quickRotate(angle: 270) }
+                } label: {
+                    Image(systemName: "rotate.left")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 52)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+                .disabled(isBusyAction)
+
+                Button {
+                    Task { await quickRotate(angle: 90) }
+                } label: {
+                    Image(systemName: "rotate.right")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 52)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+                .disabled(isBusyAction)
+
+                GlassDivider()
+
+                // Wide 1-Tap Instant Favorite -> Upload Immich & Delete Source!
+                Button {
+                    Haptics.medium()
+                    if let it = currentItem { onFavorite(it) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 16.5, weight: .semibold))
+                        Text("收藏")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.04))
+                    .frame(minWidth: 96, minHeight: 52)
+                    .background(Color(red: 1.0, green: 0.84, blue: 0.04).opacity(0.16), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 62)
+            .liquidGlassCapsule()
+        }
+    }
+
+    // MARK: - Loading & Single-Ahead Prefetch
+
+    private func loadCurrentPhoto() async {
+        guard let item = currentItem else { return }
+        let fileId = item.id
+        await MainActor.run {
+            loadedImage = nil
+            loadFailed = false
+            isShowingOriginal = false
+            isLoadingOriginal = false
+            visualRotation = 0
+            recognizedText = ""
+            highlightLiveText = false
+        }
+
+        // Step 1: Fast crisp preview (~80KB, 0ms cache hit on server when opened from grid!)
+        if let prev = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true) {
+            if Task.isCancelled { return }
+            await MainActor.run {
+                loadedImage = prev
+                ambientImage = prev
+                loadFailed = false
+            }
+        }
+
+        // Step 2: On LAN, immediately upgrade to lossless original! On VPS, keep fast thumbnail/preview!
+        if settings.isOpenListLAN {
+            await MainActor.run { isLoadingOriginal = true }
+            do {
+                let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "original", highPriority: true)
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    loadedImage = orig
+                    if ambientImage == nil { ambientImage = orig }
+                    isShowingOriginal = true
+                    isLoadingOriginal = false
+                    loadFailed = false
+                }
+            } catch {
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    isLoadingOriginal = false
+                    if loadedImage == nil { loadFailed = true }
+                }
+            }
+        } else if loadedImage == nil {
+            await MainActor.run { loadFailed = true }
+        }
+
+        // Step 3: Prefetch ONLY 1 next photo (next original on LAN, next preview on VPS) for instant triage!
+        if currentIndex + 1 < items.count {
+            let nextId = items[currentIndex + 1].id
+            let nextMode = settings.isOpenListLAN ? "original" : "preview"
+            Task.detached(priority: .utility) { [settings] in
+                _ = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: nextId, mode: nextMode, highPriority: false)
+            }
+        }
+    }
+
+    private func loadOriginalOnDemand() async {
+        guard let item = currentItem, !isLoadingOriginal else { return }
+        isLoadingOriginal = true
+        do {
+            let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: item.id, mode: "original", highPriority: true)
+            await MainActor.run {
+                loadedImage = orig
+                isShowingOriginal = true
+                isLoadingOriginal = false
+                Haptics.success()
+                showToast("已加载无损原图")
+            }
+        } catch {
+            await MainActor.run {
+                isLoadingOriginal = false
+                showToast("原图加载失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func quickRotate(angle: Int) async {
+        guard let item = currentItem, !isBusyAction else { return }
+        Haptics.light()
+        isBusyAction = true
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+            visualRotation += (angle == 90 ? 90 : -90)
+        }
+        showToast("正在旋转网盘原图…")
+        do {
+            let res = try await OpenListAPI.shared.rotate(settings: settings, id: item.id, angle: angle)
+            await MainActor.run {
+                if let updated = res.item {
+                    onItemReplaced(item.id, updated)
+                }
+                visualRotation = 0
+                reloadNonce += 1
+                isBusyAction = false
+                Haptics.success()
+                showToast("原图旋转已同步")
+            }
+        } catch {
+            await MainActor.run {
+                visualRotation = 0
+                isBusyAction = false
+                showToast("旋转失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func openEditor() async {
+        guard let item = currentItem else { return }
+        isBusyAction = true
+        showToast("正在加载原图进入裁剪…")
+        do {
+            let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: item.id, mode: "original", highPriority: true)
+            await MainActor.run {
+                editorSourceImage = orig
+                isBusyAction = false
+                showEditor = true
+            }
+        } catch {
+            await MainActor.run {
+                isBusyAction = false
+                if let fallback = loadedImage {
+                    editorSourceImage = fallback
+                    showEditor = true
+                } else {
+                    showToast("加载原图失败: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func saveEditedResult(item: OpenListItem, data: Data, saveAsNew: Bool, isPNG: Bool) async {
+        let stem = (item.displayName as NSString).deletingPathExtension
+        let filename = "\(stem.isEmpty ? item.id : stem).\(isPNG ? "png" : "jpg")"
+        do {
+            let res = try await OpenListAPI.shared.uploadEdited(
+                settings: settings,
+                id: item.id,
+                imageData: data,
+                filename: filename,
+                isPNG: isPNG,
+                saveAsNew: saveAsNew
+            )
+            await MainActor.run {
+                Haptics.success()
+                if let updated = res.item {
+                    if saveAsNew {
+                        let newIdx = onItemInserted(currentIndex, updated)
+                        currentIndex = newIdx
+                        reloadNonce += 1
+                        showToast("已另存到网盘，已进入新图浏览")
+                    } else {
+                        onItemReplaced(item.id, updated)
+                        reloadNonce += 1
+                        showToast("裁剪已替换网盘原图")
+                    }
+                } else {
+                    reloadNonce += 1
+                    showToast("保存成功")
+                }
+            }
+        } catch {
+            await MainActor.run {
+                showToast("保存失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func saveOriginalToPhotos() async {
+        guard let item = currentItem, !isBusyAction else { return }
+        isBusyAction = true
+        showToast("正在下载无损原图…")
+        do {
+            let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: item.id)
+            try await OriginalFileHelper.saveToPhotos(data: data, filename: item.displayName, mime: mime)
+            await MainActor.run {
+                isBusyAction = false
+                Haptics.success()
+                showToast("原图已保存到 iPhone 相册")
+            }
+        } catch {
+            await MainActor.run {
+                isBusyAction = false
+                showToast("保存失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func shareOriginal() async {
+        guard let item = currentItem, !isBusyAction else { return }
+        isBusyAction = true
+        showToast("正在准备原图分享…")
+        do {
+            let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: item.id)
+            let url = try OriginalFileHelper.writeTempFile(data: data, suggestedName: item.displayName, mime: mime)
+            await MainActor.run {
+                isBusyAction = false
+                sharePayload = SharePayload(fileURL: url)
+            }
+        } catch {
+            await MainActor.run {
+                isBusyAction = false
+                showToast("分享失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { toastText = text }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            await MainActor.run {
+                if toastText == text { withAnimation { toastText = nil } }
+            }
+        }
+    }
+}
+
+// MARK: - OpenList Folder Multi-Select Sheet
+
+struct OpenListFolderPickerSheet: View {
+    let initialSelected: [String]
+    let onSave: ([String]) -> Void
+
+    @EnvironmentObject var settings: HubSettings
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var currentPath = "/123pan"
+    @State private var entries: [OpenListBrowseEntry] = []
+    @State private var selected: Set<String> = []
+    @State private var loading = false
+    @State private var errorText: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button {
+                        goUp()
+                    } label: {
+                        Label("上一级", systemImage: "chevron.up")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(currentPath == "/")
+
+                    Text(currentPath)
+                        .font(.caption.monospaced())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color(white: 0.1))
+
+                if !selected.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(selected).sorted(), id: \.self) { p in
+                                Button {
+                                    selected.remove(p)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(p).font(.caption).lineLimit(1)
+                                        Image(systemName: "xmark.circle.fill").font(.caption2)
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.blue.opacity(0.35), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                    }
+                    .background(Color(white: 0.08))
+                }
+
+                if loading {
+                    Spacer()
+                    ProgressView("加载网盘目录…")
+                    Spacer()
+                } else if let err = errorText {
+                    Spacer()
+                    VStack(spacing: 12) {
+                        Text(err).font(.subheadline).foregroundColor(.orange).multilineTextAlignment(.center)
+                        Button("返回根目录") { Task { await loadDir("/") } }
+                    }
+                    .padding()
+                    Spacer()
+                } else {
+                    List {
+                        ForEach(entries) { e in
+                            let isSel = selected.contains(e.path)
+                            HStack(spacing: 12) {
+                                Button {
+                                    Haptics.light()
+                                    if isSel { selected.remove(e.path) }
+                                    else { selected.insert(e.path) }
+                                } label: {
+                                    Image(systemName: isSel ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 22))
+                                        .foregroundColor(isSel ? .blue : .secondary)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    Task { await loadDir(e.path) }
+                                } label: {
+                                    HStack {
+                                        Image(systemName: "folder.fill")
+                                            .foregroundColor(.blue)
+                                        Text(e.name)
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("选择图库文件夹 (\(selected.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存并扫描") {
+                        onSave(Array(selected).sorted())
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task {
+            selected = Set(initialSelected)
+            await loadDir("/123pan")
+        }
+    }
+
+    private func goUp() {
+        guard currentPath != "/" else { return }
+        let parent = (currentPath as NSString).deletingLastPathComponent
+        Task { await loadDir(parent.isEmpty ? "/" : parent) }
+    }
+
+    private func loadDir(_ path: String) async {
+        await MainActor.run { loading = true; errorText = nil; currentPath = path }
+        do {
+            let resp = try await OpenListAPI.shared.browse(settings: settings, path: path)
+            await MainActor.run {
+                currentPath = resp.path
+                entries = resp.entries ?? []
+                loading = false
+            }
+        } catch {
+            await MainActor.run {
+                loading = false
+                errorText = "读取目录失败: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+// MARK: - OpenList Favorites Upload Queue Sheet
+
+struct OpenListFavoritesSheet: View {
+    let onChanged: () -> Void
+    @EnvironmentObject var settings: HubSettings
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var items: [OpenListFavoriteTask] = []
+    @State private var pending = 0
+    @State private var loading = true
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                if loading {
+                    ProgressView("加载收藏队列…")
+                } else if items.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "star.circle")
+                            .font(.system(size: 40, weight: .light))
+                            .foregroundColor(.secondary)
+                        Text("暂无收藏传输记录")
+                            .foregroundColor(.secondary)
+                    }
+                } else {
+                    List(items) { task in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(task.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(task.statusLabel)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundColor(statusColor(task.status))
+                            }
+                            if let err = task.last_err, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle(pending > 0 ? "收藏队列 (\(pending) 待传)" : "收藏传输记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("立即重试") {
+                        Task {
+                            try? await OpenListAPI.shared.retryFavorites(settings: settings)
+                            try? await Task.sleep(nanoseconds: 500_000_000)
+                            await load()
+                            onChanged()
+                        }
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task { await load() }
+    }
+
+    private func statusColor(_ status: String) -> Color {
+        switch status {
+        case "done", "done_readonly": return .green
+        case "failed": return .red
+        case "waiting_pc": return .orange
+        default: return .blue
+        }
+    }
+
+    private func load() async {
+        await MainActor.run { loading = true }
+        if let resp = try? await OpenListAPI.shared.fetchFavorites(settings: settings) {
+            await MainActor.run {
+                items = resp.items ?? []
+                pending = resp.pending ?? 0
+                loading = false
+            }
+        } else {
+            await MainActor.run { loading = false }
+        }
+    }
+}

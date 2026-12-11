@@ -15,13 +15,21 @@ final class NetworkRouteManager: ObservableObject {
     private var lastResolvedCellular: Bool?
     private var lastResolvedWiFi: Bool?
     private var isResolving = false
+    private var isResolvingOL = false
+    private var lastOLResolvedAt: Date?
+    private var lastOLResolvedCellular: Bool?
+    private var lastOLResolvedWiFi: Bool?
 
     private var onRouteChangedCallback: (() -> Void)?
+    private var onOLRouteChangedCallback: (() -> Void)?
 
     private init() {}
 
-    func startMonitoring(settings: HubSettings, onRouteChanged: @escaping () -> Void) {
+    func startMonitoring(settings: HubSettings, onRouteChanged: @escaping () -> Void, onOLRouteChanged: (() -> Void)? = nil) {
         self.onRouteChangedCallback = onRouteChanged
+        if let onOL = onOLRouteChanged {
+            self.onOLRouteChangedCallback = onOL
+        }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let isCell = path.usesInterfaceType(.cellular)
@@ -31,14 +39,24 @@ final class NetworkRouteManager: ObservableObject {
                 self.lastIsWiFi = isWifi
                 Task { @MainActor in
                     let prev = settings.activeResolvedURL
-                    await self.resolveBestRoute(settings: settings, force: true)
+                    let prevOL = settings.olActiveURL
+                    async let r1: Void = self.resolveBestRoute(settings: settings, force: true)
+                    async let r2: Void = self.resolveOpenListRoute(settings: settings, force: true)
+                    _ = await (r1, r2)
                     if settings.activeResolvedURL != prev && !settings.activeResolvedURL.isEmpty {
                         self.onRouteChangedCallback?()
+                    }
+                    if settings.olActiveURL != prevOL && !settings.olActiveURL.isEmpty {
+                        self.onOLRouteChangedCallback?()
                     }
                 }
             }
         }
         pathMonitor.start(queue: monitorQueue)
+    }
+
+    func setOLRouteChangedCallback(_ cb: @escaping () -> Void) {
+        self.onOLRouteChangedCallback = cb
     }
 
     @MainActor
@@ -162,10 +180,152 @@ final class NetworkRouteManager: ObservableObject {
                     settings.hubExternalURL = normExt
                 }
             }
+            // Automatically learn VPS OpenList URL & Token from LAN Windows ImmichHub!
+            if let olVPS = health.openlist_vps_url, !olVPS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let normVPS = HubSettings.normalizeURL(olVPS)
+                if !normVPS.isEmpty {
+                    settings.olVPSURL = normVPS
+                }
+            }
+            if let olTok = health.openlist_vps_token, !olTok.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                settings.olVPSToken = olTok.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
         settings.activeResolvedURL = baseURL
         settings.activeRoute = kind
         markResolved()
+    }
+
+    /// Independently resolves the best OpenList screening endpoint (LAN Windows ImmichHub vs VPS openlist-hub).
+    /// Completely decoupled from ImmichHub PC availability: when PC is powered off, seamlessly connects to VPS!
+    @MainActor
+    func resolveOpenListRoute(settings: HubSettings, force: Bool = false) async {
+        if isResolvingOL { return }
+        if !force,
+           (settings.olActiveRoute == .lan || settings.olActiveRoute == .vps),
+           !settings.olActiveURL.isEmpty,
+           lastOLResolvedCellular == lastIsCellular,
+           lastOLResolvedWiFi == lastIsWiFi,
+           let ts = lastOLResolvedAt,
+           Date().timeIntervalSince(ts) < 90 {
+            return
+        }
+
+        isResolvingOL = true
+        defer { isResolvingOL = false }
+
+        if settings.olActiveURL.isEmpty || force {
+            settings.olActiveRoute = .discovering
+        }
+
+        let pref = settings.olRoutePreference
+        var cachedLAN = HubSettings.normalizeURL(settings.hubLANURL)
+        if Self.isIPv6URL(cachedLAN) { cachedLAN = "" }
+        let vpsURL = HubSettings.normalizeURL(settings.olVPSURL)
+        let vpsToken = settings.olVPSToken.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func applyOL(url: String, kind: OpenListActiveRoute, health: OpenListHealthResponse?) {
+            settings.olActiveURL = url
+            settings.olActiveRoute = kind
+            settings.olMattingAvailable = (kind == .lan) && (health?.matting_available ?? true)
+            if let ttl = health?.trash_ttl_minutes, ttl >= 1 {
+                settings.olTrashTTLMinutes = ttl
+            }
+            lastOLResolvedAt = Date()
+            lastOLResolvedCellular = lastIsCellular
+            lastOLResolvedWiFi = lastIsWiFi
+        }
+
+        // 1. Explicit VPS-Only or Cellular-Only -> go straight to VPS with zero LAN wait!
+        let onCellularOnly = (lastIsCellular == true && lastIsWiFi != true)
+        if pref == .vpsOnly || (pref == .auto && onCellularOnly) {
+            if !vpsURL.isEmpty, let h = await probeOpenListHealth(baseURL: vpsURL, token: vpsToken, timeout: 4.5) {
+                applyOL(url: vpsURL, kind: .vps, health: h)
+                return
+            }
+            if !vpsURL.isEmpty {
+                applyOL(url: vpsURL, kind: .vps, health: nil)
+                return
+            }
+            if pref == .vpsOnly {
+                settings.olActiveURL = ""
+                settings.olActiveRoute = .offline
+                settings.olMattingAvailable = false
+                return
+            }
+        }
+
+        // 2. Fast-path: probe cached LAN Windows OpenList (0.65s) in parallel with VPS probe!
+        let canUseVPS = (pref != .lanOnly && !vpsURL.isEmpty)
+        async let vpsProbe: OpenListHealthResponse? = canUseVPS ? probeOpenListHealth(baseURL: vpsURL, token: vpsToken, timeout: 4.0) : nil
+
+        if !cachedLAN.isEmpty, let lanH = await probeOpenListHealth(baseURL: cachedLAN, token: "", timeout: 0.70), lanH.openlist_ok == true {
+            applyOL(url: cachedLAN, kind: .lan, health: lanH)
+            return
+        }
+
+        // 3. Try quick LAN Bonjour/UDP discovery (1.0s) if cached LAN missed
+        if let hit = await discoverOnLAN(timeoutSeconds: 1.0) {
+            let discoveredURL = HubSettings.normalizeURL(hit.url)
+            if !discoveredURL.isEmpty, !Self.isIPv6URL(discoveredURL),
+               let lanH = await probeOpenListHealth(baseURL: discoveredURL, token: "", timeout: 1.2),
+               lanH.openlist_ok == true {
+                settings.hubLANURL = discoveredURL
+                applyOL(url: discoveredURL, kind: .lan, health: lanH)
+                return
+            }
+        }
+
+        // 4. Fallback seamlessly to VPS OpenList (works 100% even when local PC is powered OFF!)
+        if pref != .lanOnly {
+            let latestVPS = HubSettings.normalizeURL(settings.olVPSURL)
+            let latestTok = settings.olVPSToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !latestVPS.isEmpty {
+                if latestVPS == vpsURL, let h = await vpsProbe {
+                    applyOL(url: latestVPS, kind: .vps, health: h)
+                    return
+                }
+                if latestVPS != vpsURL, let h = await probeOpenListHealth(baseURL: latestVPS, token: latestTok, timeout: 4.0) {
+                    applyOL(url: latestVPS, kind: .vps, health: h)
+                    return
+                }
+                applyOL(url: latestVPS, kind: .vps, health: nil)
+                return
+            }
+        }
+
+        // 5. Last resort if LAN-only and cachedLAN exists
+        if pref == .lanOnly && !cachedLAN.isEmpty {
+            applyOL(url: cachedLAN, kind: .lan, health: nil)
+            return
+        }
+
+        settings.olActiveRoute = .offline
+        settings.olMattingAvailable = false
+    }
+
+    private func probeOpenListHealth(baseURL: String, token: String, timeout: TimeInterval) async -> OpenListHealthResponse? {
+        guard let url = URL(string: baseURL + "/api/openlist/health") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        if !token.isEmpty {
+            req.setValue(token, forHTTPHeaderField: "X-API-Token")
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            let decoded = try JSONDecoder().decode(OpenListHealthResponse.self, from: data)
+            if decoded.ok == true {
+                return decoded
+            }
+        } catch {}
+        return nil
     }
 
     private func probeHealth(baseURL: String, timeout: TimeInterval) async -> HubHealthResponse? {

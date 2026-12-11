@@ -9,7 +9,12 @@ struct ContentView: View {
     @EnvironmentObject var settings: HubSettings
     @Environment(\.scenePhase) private var scenePhase
 
+    @AppStorage("appSpace") private var appSpaceRaw: String = AppSpace.immich.rawValue
     @State private var activeTab: MainTab = .random
+
+    private var appSpace: AppSpace {
+        get { AppSpace(rawValue: appSpaceRaw) ?? .immich }
+    }
     @State private var randomAssets: [AssetItem] = []
     @State private var isLoadingRandom = false
 
@@ -48,56 +53,74 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
-            // Main Grid Scroll Area
-            Group {
-                if activeTab == .random {
-                    randomGridView
-                } else {
-                    trashGridView
+            // Main Space Switcher (Immich vs OpenList Cloud Screening)
+            if appSpace == .openlist {
+                OpenListSpaceView(onOpenSettings: { showSettings = true })
+                    .environmentObject(settings)
+            } else {
+                // Main Grid Scroll Area (Immich)
+                ZStack {
+                    if activeTab == .random {
+                        randomGridView
+                    } else {
+                        trashGridView
+                    }
+                }
+
+                // Progressive Top Status-Bar Blur Shield (iOS 27 Glass Depth)
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black.opacity(0.76), location: 0.0),
+                            .init(color: .black.opacity(0.32), location: 0.55),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 118)
+                    .allowsHitTesting(false)
+                    Spacer()
+                }
+                .ignoresSafeArea(edges: .top)
+
+                // Floating iOS 27 Liquid Glass Chrome (Immich)
+                VStack(spacing: 0) {
+                    topBar
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+
+                    Spacer()
+
+                    if let msg = toastMessage {
+                        Text(msg)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .liquidGlassCapsule()
+                            .padding(.bottom, activeTab == .trash && trashSelectMode ? 10 : 76)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    if activeTab == .trash && (trashSelectMode || !selectedTrashIds.isEmpty) {
+                        trashActionDock
+                            .padding(.bottom, 74)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
             }
 
-            // Progressive Top Status-Bar Blur Shield (iOS 27 Glass Depth)
-            VStack(spacing: 0) {
-                LinearGradient(
-                    stops: [
-                        .init(color: .black.opacity(0.76), location: 0.0),
-                        .init(color: .black.opacity(0.32), location: 0.55),
-                        .init(color: .clear, location: 1.0)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 118)
-                .allowsHitTesting(false)
+            // Floating Bottom Liquid Glass Space Switcher (Immich | 网盘筛选)
+            VStack {
                 Spacer()
-            }
-            .ignoresSafeArea(edges: .top)
-
-            // Floating iOS 27 Liquid Glass Chrome
-            VStack(spacing: 0) {
-                topBar
-                    .padding(.horizontal, 12)
-                    .padding(.top, 6)
-
-                Spacer()
-
-                if let msg = toastMessage {
-                    Text(msg)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .liquidGlassCapsule()
-                        .padding(.bottom, activeTab == .trash && trashSelectMode ? 10 : 18)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                HStack(spacing: 3) {
+                    spacePillButton(title: "Immich", icon: "photo.on.rectangle.angled", space: .immich)
+                    spacePillButton(title: "网盘筛选", icon: "icloud", space: .openlist)
                 }
-
-                if activeTab == .trash && (trashSelectMode || !selectedTrashIds.isEmpty) {
-                    trashActionDock
-                        .padding(.bottom, 12)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+                .padding(4)
+                .liquidGlassCapsule()
+                .padding(.bottom, 10)
             }
         }
         .preferredColorScheme(.dark)
@@ -108,7 +131,9 @@ struct ContentView: View {
                     await refreshTrashCount()
                 }
             }
-            await NetworkRouteManager.shared.resolveBestRoute(settings: settings)
+            async let r1: Void = NetworkRouteManager.shared.resolveBestRoute(settings: settings)
+            async let r2: Void = NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
+            _ = await (r1, r2)
             await loadRandom()
             await refreshTrashCount()
         }
@@ -116,7 +141,9 @@ struct ContentView: View {
             if newPhase == .active {
                 Task {
                     let prev = settings.activeResolvedURL
-                    await NetworkRouteManager.shared.resolveBestRoute(settings: settings)
+                    async let r1: Void = NetworkRouteManager.shared.resolveBestRoute(settings: settings)
+                    async let r2: Void = NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
+                    _ = await (r1, r2)
                     if settings.activeResolvedURL != prev || randomAssets.isEmpty {
                         await loadRandom()
                         await refreshTrashCount()
@@ -270,6 +297,32 @@ struct ContentView: View {
         case .discovering: return .orange
         case .offline: return Color(red: 1.0, green: 0.27, blue: 0.23)
         }
+    }
+
+    private func spacePillButton(title: String, icon: String, space: AppSpace) -> some View {
+        let isActive = appSpace == space
+        return Button {
+            Haptics.light()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                appSpaceRaw = space.rawValue
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+            }
+            .foregroundColor(isActive ? .white : .white.opacity(0.62))
+            .padding(.horizontal, 15)
+            .frame(height: 36)
+            .background(
+                isActive ? AnyShapeStyle(.white.opacity(0.22)) : AnyShapeStyle(.clear),
+                in: Capsule()
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(LiquidPressButtonStyle(scale: 0.95))
     }
 
     private func tabPillButton(title: String, count: Int, tab: MainTab) -> some View {
@@ -825,6 +878,61 @@ struct SettingsSheet: View {
                     }
                 }
 
+                Section {
+                    HStack {
+                        Text("网盘当前链路")
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(settings.olActiveRoute == .lan ? Color.green : (settings.olActiveRoute == .vps ? Color.blue : Color.orange))
+                                .frame(width: 8, height: 8)
+                            Text(settings.olActiveRoute.label)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(settings.olActiveRoute == .lan ? .green : (settings.olActiveRoute == .vps ? .blue : .orange))
+                        }
+                    }
+                    if !settings.olActiveURL.isEmpty {
+                        HStack {
+                            Text("当前地址")
+                            Spacer()
+                            Text(settings.olActiveURL)
+                                .font(.caption.monospaced())
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Picker("网盘连接方式", selection: $settings.olRoutePrefRaw) {
+                        ForEach(OpenListRoutePreference.allCases) { p in
+                            Text(p.title).tag(p.rawValue)
+                        }
+                    }
+                    TextField("VPS 网盘服务地址 (例: http://host:port)", text: $settings.olVPSURL)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    SecureField("VPS 访问密钥 (Token)", text: $settings.olVPSToken)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        scanning = true
+                        Task {
+                            await NetworkRouteManager.shared.resolveOpenListRoute(settings: settings, force: true)
+                            await MainActor.run { scanning = false }
+                        }
+                    } label: {
+                        HStack {
+                            Text(scanning ? "正在检测网盘线路…" : "重新检测网盘线路")
+                            Spacer()
+                            if scanning { ProgressView() }
+                        }
+                    }
+                    .disabled(scanning)
+                } header: {
+                    Text("OpenList 网盘筛选")
+                } footer: {
+                    Text("自动模式优先使用局域网电脑端 OpenList（展示无损原图且支持电脑 GPU 智能去背）；电脑关机或外出时无缝切到 VPS OpenList（展示省流缩略图，收藏后自动排队待电脑上线传回 Immich）。首次在局域网连接会自动同步 VPS 地址与密钥。")
+                }
+
                 Section("浏览偏好") {
                     Stepper("每次随机抽取: \(settings.randomCount) 张", value: $settings.randomCount, in: 10...200, step: 10)
                     Stepper("网格列数: \(settings.gridColumns) 列", value: $settings.gridColumns, in: 2...4)
@@ -839,6 +947,7 @@ struct SettingsSheet: View {
                     }
                     Button("清空本地图片缓存", role: .destructive) {
                         HubAPI.shared.clearImageCache()
+                        OpenListAPI.shared.clearCache()
                     }
                 }
             }
@@ -848,7 +957,9 @@ struct SettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
                         Task {
-                            await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
+                            async let r1: Void = NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
+                            async let r2: Void = NetworkRouteManager.shared.resolveOpenListRoute(settings: settings, force: true)
+                            _ = await (r1, r2)
                             onSaved()
                             dismiss()
                         }
