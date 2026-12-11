@@ -416,15 +416,15 @@ final class OpenListAPI: @unchecked Sendable {
                 var path = "/api/openlist/media/\(fileId)?mode=\(mode)"
                 if !buster.isEmpty { path += "&t=\(buster)" }
                 var lastErr: Error = HubAPIError.invalidImage
-                for attempt in 0..<2 {
+                let backoffsNs: [UInt64] = [500_000_000, 1_500_000_000]
+                for attempt in 0..<3 {
                     if Task.isCancelled { throw CancellationError() }
                     do {
-                        let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: mode == "original" ? 120 : 65)
+                        let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: mode == "original" ? 120 : 75)
                         let (data, resp) = try await self.performDataRequest(req, using: sess, priority: priority)
                         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
                             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                             let err = HubAPIError.httpError(code, Self.extractDetail(from: data) ?? "图片加载失败")
-                            if code >= 400 && code < 500 { throw err }
                             throw err
                         }
                         if Task.isCancelled { throw CancellationError() }
@@ -447,9 +447,10 @@ final class OpenListAPI: @unchecked Sendable {
                         lastErr = error
                         if Task.isCancelled { throw error }
                         if let urlErr = error as? URLError, urlErr.code == .cancelled { throw error }
+                        // Never retry 4xx (e.g. 404 ghost file evicted by server) -> zero wasted traffic!
                         if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 { throw error }
-                        if attempt == 0 {
-                            try? await Task.sleep(nanoseconds: 300_000_000)
+                        if attempt < backoffsNs.count {
+                            try? await Task.sleep(nanoseconds: backoffsNs[attempt])
                         }
                     }
                 }
@@ -527,19 +528,20 @@ final class OpenListAPI: @unchecked Sendable {
             }
         }
 
-        // 4. Network fetch with 1 automatic retry + cache storage
+        // 4. Network fetch with up to 3 automatic retries on transient errors + immediate cancellation support
         var path = "/api/openlist/media/\(fileId)?mode=original"
         if !buster.isEmpty { path += "&t=\(buster)" }
         var lastErr: Error = HubAPIError.invalidImage
-        for attempt in 0..<2 {
+        let backoffsNs: [UInt64] = [500_000_000, 1_500_000_000]
+        for attempt in 0..<3 {
             if Task.isCancelled { throw CancellationError() }
             do {
                 let req = try makeRequest(settings: settings, path: path, method: "GET", timeout: 150)
                 let (data, resp) = try await performDataRequest(req, using: session(for: settings), priority: URLSessionTask.highPriority)
+                if Task.isCancelled { throw CancellationError() }
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
                     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                     let err = HubAPIError.httpError(code, Self.extractDetail(from: data) ?? "下载原图失败")
-                    if code >= 400 && code < 500 { throw err }
                     throw err
                 }
                 let mime = http.value(forHTTPHeaderField: "Content-Type") ?? Self.sniffMIME(from: data)
@@ -551,8 +553,8 @@ final class OpenListAPI: @unchecked Sendable {
                 if Task.isCancelled { throw error }
                 if let urlErr = error as? URLError, urlErr.code == .cancelled { throw error }
                 if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 { throw error }
-                if attempt == 0 {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                if attempt < backoffsNs.count {
+                    try? await Task.sleep(nanoseconds: backoffsNs[attempt])
                 }
             }
         }

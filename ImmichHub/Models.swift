@@ -251,6 +251,7 @@ struct OpenListFavoriteTask: Identifiable, Hashable, Codable {
         switch status {
         case "pending": return "排队中"
         case "waiting_pc": return "等待电脑上线"
+        case "retry_wait": return "网盘重试中"
         case "uploading": return "上传中"
         case "done": return "已入库并删原图"
         case "done_readonly": return "已入库(只读盘)"

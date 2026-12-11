@@ -47,6 +47,7 @@ struct PhotoViewerView: View {
     @State private var sharePayload: SharePayload?
     @State private var editorSession: ImmichEditorSession?
     @State private var mattingSession: ImmichMattingSession?
+    @State private var pendingActionTask: Task<Void, Never>?
     @State private var showPermDeleteAlert = false
 
     private var currentAsset: AssetItem? {
@@ -183,6 +184,12 @@ struct PhotoViewerView: View {
             loadFailed = false
             await loadCurrentImage()
         }
+        .onChange(of: currentAsset?.id) { _ in
+            cancelPendingAction()
+        }
+        .onDisappear {
+            cancelPendingAction()
+        }
         .sheet(item: $sharePayload) { payload in
             ActivityView(activityItems: [payload.fileURL])
         }
@@ -275,7 +282,7 @@ struct PhotoViewerView: View {
                     } else {
                         Button {
                             Haptics.light()
-                            Task { await forceLoadOriginalOnExternal() }
+                            launchPhotoAction { await forceLoadOriginalOnExternal() }
                         } label: {
                             Text(settings.isHubExternalWAN ? settings.wanQuality.shortBadge : "省流")
                                 .font(.system(size: 10.5, weight: .bold))
@@ -327,7 +334,7 @@ struct PhotoViewerView: View {
 
             // Quick Share Original Circle
             Button {
-                Task { await shareOriginal() }
+                launchPhotoAction { await shareOriginal() }
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
@@ -345,7 +352,7 @@ struct PhotoViewerView: View {
                     Button {
                         Haptics.light()
                         if settings.mode == .hubServer {
-                            Task { await openMatting() }
+                            launchPhotoAction { await openMatting() }
                         } else {
                             showToast("AI 智能去背由电脑端 GPU 加速，请在设置中切换到「ImmichHub 服务」模式")
                         }
@@ -354,7 +361,7 @@ struct PhotoViewerView: View {
                     }
 
                     Button {
-                        Task { await openEditor() }
+                        launchPhotoAction { await openEditor() }
                     } label: {
                         Label("裁剪与翻转编辑", systemImage: "crop")
                     }
@@ -368,7 +375,7 @@ struct PhotoViewerView: View {
                 }
 
                 Button {
-                    Task { await saveOriginalToPhotos() }
+                    launchPhotoAction { await saveOriginalToPhotos() }
                 } label: {
                     Label("保存原图到相册", systemImage: "arrow.down.to.line")
                 }
@@ -400,7 +407,7 @@ struct PhotoViewerView: View {
 
                 if isExternalDataSaver && !isShowingOriginal {
                     Button {
-                        Task { await forceLoadOriginalOnExternal() }
+                        launchPhotoAction { await forceLoadOriginalOnExternal() }
                     } label: {
                         Label("手动加载无损原图", systemImage: "photo.badge.arrow.down")
                     }
@@ -685,16 +692,35 @@ struct PhotoViewerView: View {
         }
     }
 
+    private func cancelPendingAction() {
+        pendingActionTask?.cancel()
+        pendingActionTask = nil
+        isBusyAction = false
+    }
+
+    private func launchPhotoAction(_ work: @escaping () async -> Void) {
+        pendingActionTask?.cancel()
+        pendingActionTask = Task { await work() }
+    }
+
+    private func isCancelledError(_ error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        return false
+    }
+
     private func forceLoadOriginalOnExternal() async {
         guard let asset = currentAsset else { return }
+        let targetId = asset.id
         await MainActor.run {
             isLoadingOriginal = true
             showToast("正在加载无损原图…")
         }
         do {
-            let orig = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "original", highPriority: true)
+            let orig = try await HubAPI.shared.fetchImage(settings: settings, assetId: targetId, kind: "original", highPriority: true)
             if !Task.isCancelled {
                 await MainActor.run {
+                    guard currentAsset?.id == targetId else { return }
                     loadedImage = orig
                     isShowingOriginal = true
                     isLoadingOriginal = false
@@ -704,7 +730,12 @@ struct PhotoViewerView: View {
                 }
             }
         } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isLoadingOriginal = false }
+                return
+            }
             await MainActor.run {
+                guard currentAsset?.id == targetId else { return }
                 isLoadingOriginal = false
                 showToast("原图加载失败")
             }
@@ -740,35 +771,55 @@ struct PhotoViewerView: View {
     }
 
     private func shareOriginal() async {
-        guard let asset = currentAsset, !isBusyAction else { return }
+        guard let asset = currentAsset else { return }
+        let targetId = asset.id
         Haptics.light()
-        let cached = HubAPI.shared.hasCachedOriginalData(for: asset.id)
+        let cached = HubAPI.shared.hasCachedOriginalData(for: targetId)
         await MainActor.run {
             isBusyAction = true
             if !cached { showToast("正在获取原图用于分享…") }
         }
         do {
-            let (data, mime) = try await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "original")
+            let (data, mime) = try await HubAPI.shared.fetchImageData(settings: settings, assetId: targetId, kind: "original")
+            if Task.isCancelled {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             let url = try OriginalFileHelper.writeTempFile(data: data, suggestedName: asset.displayName, mime: mime)
             await MainActor.run {
                 isBusyAction = false
+                guard currentAsset?.id == targetId else { return }
                 sharePayload = SharePayload(fileURL: url)
             }
         } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             await MainActor.run {
                 isBusyAction = false
-                showToast("获取原图失败: \(error.localizedDescription)")
+                if currentAsset?.id == targetId {
+                    showToast("获取原图失败: \(error.localizedDescription)")
+                }
             }
         }
     }
 
     private func saveOriginalToPhotos() async {
-        guard let asset = currentAsset, !isBusyAction else { return }
+        guard let asset = currentAsset else { return }
+        let targetId = asset.id
         Haptics.light()
-        isBusyAction = true
-        showToast("正在下载原图到相册…")
+        let cached = HubAPI.shared.hasCachedOriginalData(for: targetId)
+        await MainActor.run {
+            isBusyAction = true
+            if !cached { showToast("正在下载原图到相册…") }
+        }
         do {
-            let (data, _) = try await HubAPI.shared.fetchImageData(settings: settings, assetId: asset.id, kind: "original")
+            let (data, _) = try await HubAPI.shared.fetchImageData(settings: settings, assetId: targetId, kind: "original")
+            if Task.isCancelled {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             try await OriginalFileHelper.saveToPhotos(data: data, filename: asset.displayName)
             await MainActor.run {
                 isBusyAction = false
@@ -776,40 +827,66 @@ struct PhotoViewerView: View {
                 showToast("原图已保存到系统相册")
             }
         } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             await MainActor.run {
                 isBusyAction = false
-                showToast("保存失败: \(error.localizedDescription)")
+                if currentAsset?.id == targetId {
+                    showToast("保存失败: \(error.localizedDescription)")
+                }
             }
         }
     }
 
     private func openMatting() async {
         guard let asset = currentAsset else { return }
+        let targetId = asset.id
+        let previewSnap = loadedImage
         try? await Task.sleep(nanoseconds: 160_000_000)
+        if Task.isCancelled { return }
         await MainActor.run {
-            mattingSession = ImmichMattingSession(asset: asset, preview: loadedImage)
+            guard currentAsset?.id == targetId else { return }
+            mattingSession = ImmichMattingSession(asset: asset, preview: previewSnap)
         }
     }
 
     private func openEditor() async {
-        guard let asset = currentAsset, !isBusyAction else { return }
+        guard let asset = currentAsset else { return }
+        let targetId = asset.id
         Haptics.light()
-        let cached = HubAPI.shared.hasCachedOriginalData(for: asset.id)
+        let cached = HubAPI.shared.hasCachedOriginalData(for: targetId)
         await MainActor.run {
             isBusyAction = true
             if !cached { showToast("正在加载原图进入编辑…") }
         }
         try? await Task.sleep(nanoseconds: 160_000_000)
+        if Task.isCancelled {
+            await MainActor.run { isBusyAction = false }
+            return
+        }
         do {
-            let img = try await HubAPI.shared.fetchRawOriginalImage(settings: settings, assetId: asset.id)
+            let img = try await HubAPI.shared.fetchRawOriginalImage(settings: settings, assetId: targetId)
+            if Task.isCancelled {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             await MainActor.run {
                 isBusyAction = false
+                guard currentAsset?.id == targetId else { return }
                 editorSession = ImmichEditorSession(asset: asset, image: img)
             }
         } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             await MainActor.run {
                 isBusyAction = false
-                showToast("原图加载失败")
+                if currentAsset?.id == targetId {
+                    showToast("原图加载失败")
+                }
             }
         }
     }

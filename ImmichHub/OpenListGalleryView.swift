@@ -8,6 +8,7 @@ struct OpenListAsyncImage: View {
     let mode: String // "thumb" | "preview" | "original"
     var reloadToken: Int = 0
     var contentMode: ContentMode = .fill
+    var onMissingFile: ((String) -> Void)? = nil
 
     @EnvironmentObject var settings: HubSettings
     @State private var image: UIImage?
@@ -47,23 +48,23 @@ struct OpenListAsyncImage: View {
 
     private func load() async {
         failed = false
-        for attempt in 0..<2 {
-            do {
-                let img = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: mode)
-                if Task.isCancelled { return }
+        do {
+            // OpenListAPI.fetchImage already performs up to 3 automatic retries with backoff (and fast-fails 404).
+            let img = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: mode)
+            if Task.isCancelled { return }
+            await MainActor.run {
+                self.image = img
+                self.failed = false
+            }
+        } catch {
+            if Task.isCancelled { return }
+            if case HubAPIError.httpError(let code, _) = error, code == 404 {
                 await MainActor.run {
-                    self.image = img
-                    self.failed = false
+                    self.onMissingFile?(fileId)
                 }
                 return
-            } catch {
-                if Task.isCancelled { return }
-                if attempt == 0 {
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                } else {
-                    await MainActor.run { self.failed = true }
-                }
             }
+            await MainActor.run { self.failed = true }
         }
     }
 }
@@ -584,8 +585,12 @@ struct OpenListSpaceView: View {
                         Color.clear
                             .aspectRatio(1, contentMode: .fit)
                             .overlay(
-                                OpenListAsyncImage(fileId: item.id, mode: "thumb", reloadToken: refreshToken, contentMode: .fill)
-                                    .allowsHitTesting(false)
+                                OpenListAsyncImage(fileId: item.id, mode: "thumb", reloadToken: refreshToken, contentMode: .fill) { missingId in
+                                    // Ghost file already deleted on the peer node & evicted by server -> cleanly drop & refill!
+                                    randomItems.removeAll { $0.id == missingId }
+                                    scheduleRollingRefill()
+                                }
+                                .allowsHitTesting(false)
                             )
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .overlay(
@@ -637,8 +642,12 @@ struct OpenListSpaceView: View {
                         Color.clear
                             .aspectRatio(1, contentMode: .fit)
                             .overlay(
-                                OpenListAsyncImage(fileId: item.id, mode: "thumb", reloadToken: refreshToken, contentMode: .fill)
-                                    .allowsHitTesting(false)
+                                OpenListAsyncImage(fileId: item.id, mode: "thumb", reloadToken: refreshToken, contentMode: .fill) { missingId in
+                                    // Ghost file already deleted on the peer node & evicted by server -> cleanly drop & refill!
+                                    randomItems.removeAll { $0.id == missingId }
+                                    scheduleRollingRefill()
+                                }
+                                .allowsHitTesting(false)
                             )
                             .overlay(alignment: .bottomLeading) {
                                 Text(item.remainingBadge)
@@ -1041,6 +1050,7 @@ struct OpenListViewerView: View {
     @State private var editorSession: OpenListEditorSession?
     @State private var mattingSession: OpenListMattingSession?
     @State private var prefetchTask: Task<Void, Never>?
+    @State private var pendingActionTask: Task<Void, Never>?
     @State private var showPermDeleteAlert = false
 
     private var currentItem: OpenListItem? {
@@ -1160,6 +1170,11 @@ struct OpenListViewerView: View {
         .task(id: "\(currentItem?.id ?? "")|\(reloadNonce)|\(settings.olActiveURL)") {
             await loadCurrentPhoto()
         }
+        .onChange(of: currentItem?.id) { _ in
+            // CRITICAL: Switching / deleting / favoriting a photo IMMEDIATELY aborts any in-flight
+            // Crop / Share / Save / Matting / LoadOriginal download -> ZERO ghost popups & ZERO wasted traffic!
+            cancelPendingAction()
+        }
         .sheet(item: $sharePayload) { payload in
             ActivityView(activityItems: [payload.fileURL])
         }
@@ -1224,6 +1239,7 @@ struct OpenListViewerView: View {
         }
         .onDisappear {
             prefetchTask?.cancel()
+            cancelPendingAction()
         }
         .alert("彻底删除网盘原文件？", isPresented: $showPermDeleteAlert) {
             Button("取消", role: .cancel) {}
@@ -1276,7 +1292,7 @@ struct OpenListViewerView: View {
                 } else if settings.isOpenListVPS {
                     Button {
                         Haptics.light()
-                        Task { await loadOriginalOnDemand() }
+                        launchPhotoAction { await loadOriginalOnDemand() }
                     } label: {
                         Text("缩略图")
                             .font(.system(size: 10.5, weight: .bold))
@@ -1312,7 +1328,7 @@ struct OpenListViewerView: View {
             }
 
             Button {
-                Task { await shareOriginal() }
+                launchPhotoAction { await shareOriginal() }
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
@@ -1329,14 +1345,14 @@ struct OpenListViewerView: View {
                     if settings.isOpenListLAN {
                         Button {
                             Haptics.light()
-                            Task { await openMatting() }
+                            launchPhotoAction { await openMatting() }
                         } label: {
                             Label("AI 智能去背 (电脑 GPU)", systemImage: "wand.and.stars")
                         }
                     }
 
                     Button {
-                        Task { await openEditor() }
+                        launchPhotoAction { await openEditor() }
                     } label: {
                         Label("裁剪与翻转编辑", systemImage: "crop")
                     }
@@ -1366,7 +1382,7 @@ struct OpenListViewerView: View {
                 Divider()
 
                 Button {
-                    Task { await saveOriginalToPhotos() }
+                    launchPhotoAction { await saveOriginalToPhotos() }
                 } label: {
                     Label("保存原图到相册", systemImage: "arrow.down.to.line")
                 }
@@ -1391,7 +1407,7 @@ struct OpenListViewerView: View {
                 if settings.isOpenListVPS && !isShowingOriginal {
                     Divider()
                     Button {
-                        Task { await loadOriginalOnDemand() }
+                        launchPhotoAction { await loadOriginalOnDemand() }
                     } label: {
                         Label("手动加载无损原图", systemImage: "photo.badge.arrow.down")
                     }
@@ -1448,6 +1464,7 @@ struct OpenListViewerView: View {
                 // Wide 1-Tap Instant Delete -> Virtual Trash (Zero Popup!)
                 Button {
                     Haptics.medium()
+                    cancelPendingAction()
                     if let it = currentItem { onDelete(it) }
                 } label: {
                     HStack(spacing: 6) {
@@ -1494,6 +1511,7 @@ struct OpenListViewerView: View {
                 // Wide 1-Tap Instant Favorite -> Upload Immich & Delete Source!
                 Button {
                     Haptics.medium()
+                    cancelPendingAction()
                     if let it = currentItem { onFavorite(it) }
                 } label: {
                     HStack(spacing: 6) {
@@ -1554,10 +1572,15 @@ struct OpenListViewerView: View {
                     }
                 } catch {
                     if Task.isCancelled { return }
+                    if case HubAPIError.httpError(let code, _) = error, code == 404 {
+                        await handleMissingPhotoInViewer(fileId: fileId)
+                        return
+                    }
                     // Graceful fallback to preview if original failed transiently
                     if let prev = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true),
                        !Task.isCancelled {
                         await MainActor.run {
+                            guard currentItem?.id == fileId else { return }
                             loadedImage = prev
                             if ambientImage == nil { ambientImage = prev }
                             isShowingOriginal = false
@@ -1566,6 +1589,7 @@ struct OpenListViewerView: View {
                         }
                     } else if !Task.isCancelled {
                         await MainActor.run {
+                            guard currentItem?.id == fileId else { return }
                             isLoadingOriginal = false
                             if loadedImage == nil { loadFailed = true }
                         }
@@ -1578,13 +1602,19 @@ struct OpenListViewerView: View {
                 let prev = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true)
                 if Task.isCancelled { return }
                 await MainActor.run {
+                    guard currentItem?.id == fileId else { return }
                     loadedImage = prev
                     ambientImage = prev
                     loadFailed = false
                 }
             } catch {
                 if Task.isCancelled { return }
+                if case HubAPIError.httpError(let code, _) = error, code == 404 {
+                    await handleMissingPhotoInViewer(fileId: fileId)
+                    return
+                }
                 await MainActor.run {
+                    guard currentItem?.id == fileId else { return }
                     if loadedImage == nil { loadFailed = true }
                 }
             }
@@ -1606,12 +1636,47 @@ struct OpenListViewerView: View {
         }
     }
 
+    private func handleMissingPhotoInViewer(fileId: String) async {
+        await MainActor.run {
+            isLoadingOriginal = false
+            items.removeAll { $0.id == fileId }
+            if items.isEmpty {
+                onClose()
+            } else {
+                if currentIndex >= items.count { currentIndex = items.count - 1 }
+                showToast("该图片已在另一端删除，已自动跳过")
+            }
+        }
+    }
+
+    private func cancelPendingAction() {
+        pendingActionTask?.cancel()
+        pendingActionTask = nil
+        isBusyAction = false
+    }
+
+    private func launchPhotoAction(_ work: @escaping () async -> Void) {
+        pendingActionTask?.cancel()
+        pendingActionTask = Task {
+            await work()
+        }
+    }
+
+    private func isCancelledError(_ error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        return false
+    }
+
     private func loadOriginalOnDemand() async {
         guard let item = currentItem, !isLoadingOriginal else { return }
-        isLoadingOriginal = true
+        let targetId = item.id
+        await MainActor.run { isLoadingOriginal = true }
         do {
-            let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: item.id, mode: "original", highPriority: true)
+            let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: targetId, mode: "original", highPriority: true)
+            if Task.isCancelled { return }
             await MainActor.run {
+                guard currentItem?.id == targetId else { return }
                 loadedImage = orig
                 isShowingOriginal = true
                 isLoadingOriginal = false
@@ -1619,7 +1684,16 @@ struct OpenListViewerView: View {
                 showToast("已加载无损原图")
             }
         } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isLoadingOriginal = false }
+                return
+            }
+            if case HubAPIError.httpError(let code, _) = error, code == 404 {
+                await handleMissingPhotoInViewer(fileId: targetId)
+                return
+            }
             await MainActor.run {
+                guard currentItem?.id == targetId else { return }
                 isLoadingOriginal = false
                 showToast("原图加载失败: \(error.localizedDescription)")
             }
@@ -1628,43 +1702,53 @@ struct OpenListViewerView: View {
 
     private func quickRotate(angle: Int) async {
         guard let item = currentItem, !isBusyAction else { return }
+        let targetId = item.id
         Haptics.light()
         isBusyAction = true
         // Optimistically rotate locally in 0ms so user sees immediate result while server stages & syncs in background!
+        var localRotated: UIImage?
         if let curImg = loadedImage {
             let deg: CGFloat = (angle == 90) ? 90 : -90
-            let localRotated = curImg.rotatedByDegrees(deg)
+            let rotated = curImg.rotatedByDegrees(deg)
+            localRotated = rotated
             await MainActor.run {
-                loadedImage = localRotated
-                ambientImage = localRotated
+                guard currentItem?.id == targetId else { return }
+                loadedImage = rotated
+                ambientImage = rotated
                 visualRotation = 0
-                OpenListAPI.shared.seedImageCache(for: item.id, image: localRotated)
+                OpenListAPI.shared.seedImageCache(for: targetId, image: rotated)
             }
         } else {
             await MainActor.run {
+                guard currentItem?.id == targetId else { return }
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                     visualRotation += (angle == 90 ? 90 : -90)
                 }
             }
         }
         do {
-            let res = try await OpenListAPI.shared.rotate(settings: settings, id: item.id, angle: angle)
+            let res = try await OpenListAPI.shared.rotate(settings: settings, id: targetId, angle: angle)
             await MainActor.run {
-                if let curImg = loadedImage, let nid = res.new_id {
-                    OpenListAPI.shared.seedImageCache(for: nid, image: curImg)
+                // Use captured localRotated (NEVER live loadedImage!) so swiping away during rotate cannot corrupt another photo!
+                if let rotImg = localRotated, let nid = res.new_id {
+                    OpenListAPI.shared.seedImageCache(for: nid, image: rotImg)
                 }
                 if let updated = res.item {
-                    onItemReplaced(item.id, updated)
+                    onItemReplaced(targetId, updated)
                 }
-                visualRotation = 0
+                if currentItem?.id == targetId || currentItem?.id == res.new_id {
+                    visualRotation = 0
+                }
                 isBusyAction = false
                 Haptics.success()
                 showToast("已即时旋转（后台静默同步网盘）")
             }
         } catch {
             await MainActor.run {
-                visualRotation = 0
-                reloadNonce += 1
+                if currentItem?.id == targetId {
+                    visualRotation = 0
+                    reloadNonce += 1
+                }
                 isBusyAction = false
                 showToast("旋转失败: \(error.localizedDescription)")
             }
@@ -1673,16 +1757,22 @@ struct OpenListViewerView: View {
 
     private func openMatting() async {
         guard let item = currentItem else { return }
+        let targetId = item.id
+        let previewSnap = loadedImage
         // Let iOS Menu dismissal finish cleanly before presenting fullScreenCover (prevents black-screen transition deadlock!)
         try? await Task.sleep(nanoseconds: 160_000_000)
+        if Task.isCancelled { return }
         await MainActor.run {
-            mattingSession = OpenListMattingSession(item: item, preview: loadedImage)
+            guard currentItem?.id == targetId else { return }
+            mattingSession = OpenListMattingSession(item: item, preview: previewSnap)
         }
     }
 
     private func openEditor() async {
-        guard let item = currentItem, !isBusyAction else { return }
-        let alreadyCached = OpenListAPI.shared.hasCachedOriginalData(for: item.id) || (isShowingOriginal && loadedImage != nil)
+        guard let item = currentItem else { return }
+        let targetId = item.id
+        let fallbackSnapshot = loadedImage
+        let alreadyCached = OpenListAPI.shared.hasCachedOriginalData(for: targetId) || (isShowingOriginal && fallbackSnapshot != nil)
         await MainActor.run {
             isBusyAction = true
             if !alreadyCached {
@@ -1691,18 +1781,39 @@ struct OpenListViewerView: View {
         }
         // Let iOS Menu dismissal finish cleanly so fullScreenCover NEVER collides with UIContextMenu dismissal!
         try? await Task.sleep(nanoseconds: 160_000_000)
+        if Task.isCancelled {
+            await MainActor.run { isBusyAction = false }
+            return
+        }
 
         do {
-            // Reuses cached raw original bytes on LAN (0 network, <40ms off-thread decode!)
-            let orig = try await OpenListAPI.shared.fetchRawOriginalImage(settings: settings, fileId: item.id)
+            // Reuses cached raw original bytes on LAN (0 network, <40ms off-thread decode!).
+            // Automatically cancelled if user swipes / deletes / favorites away -> ZERO wasted traffic!
+            let orig = try await OpenListAPI.shared.fetchRawOriginalImage(settings: settings, fileId: targetId)
+            if Task.isCancelled {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             await MainActor.run {
                 isBusyAction = false
+                guard currentItem?.id == targetId else { return }
                 editorSession = OpenListEditorSession(item: item, image: orig)
             }
         } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
+            if case HubAPIError.httpError(let code, _) = error, code == 404 {
+                await MainActor.run { isBusyAction = false }
+                await handleMissingPhotoInViewer(fileId: targetId)
+                return
+            }
             await MainActor.run {
                 isBusyAction = false
-                if let fallback = loadedImage {
+                // STRICT GUARD: only open fallback if user is STILL viewing this exact same photo!
+                guard currentItem?.id == targetId else { return }
+                if let fallback = fallbackSnapshot {
                     editorSession = OpenListEditorSession(item: item, image: fallback)
                 } else {
                     showToast("加载原图失败: \(error.localizedDescription)")
@@ -1774,14 +1885,19 @@ struct OpenListViewerView: View {
     }
 
     private func saveOriginalToPhotos() async {
-        guard let item = currentItem, !isBusyAction else { return }
-        let cached = OpenListAPI.shared.hasCachedOriginalData(for: item.id)
+        guard let item = currentItem else { return }
+        let targetId = item.id
+        let cached = OpenListAPI.shared.hasCachedOriginalData(for: targetId)
         await MainActor.run {
             isBusyAction = true
             if !cached { showToast("正在下载无损原图…") }
         }
         do {
-            let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: item.id)
+            let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: targetId)
+            if Task.isCancelled {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             try await OriginalFileHelper.saveToPhotos(data: data, filename: item.displayName, mime: mime)
             await MainActor.run {
                 isBusyAction = false
@@ -1789,31 +1905,49 @@ struct OpenListViewerView: View {
                 showToast("原图已保存到 iPhone 相册")
             }
         } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             await MainActor.run {
                 isBusyAction = false
-                showToast("保存失败: \(error.localizedDescription)")
+                if currentItem?.id == targetId {
+                    showToast("保存失败: \(error.localizedDescription)")
+                }
             }
         }
     }
 
     private func shareOriginal() async {
-        guard let item = currentItem, !isBusyAction else { return }
-        let cached = OpenListAPI.shared.hasCachedOriginalData(for: item.id)
+        guard let item = currentItem else { return }
+        let targetId = item.id
+        let cached = OpenListAPI.shared.hasCachedOriginalData(for: targetId)
         await MainActor.run {
             isBusyAction = true
             if !cached { showToast("正在准备原图分享…") }
         }
         do {
-            let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: item.id)
+            let (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: targetId)
+            if Task.isCancelled {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             let url = try OriginalFileHelper.writeTempFile(data: data, suggestedName: item.displayName, mime: mime)
             await MainActor.run {
                 isBusyAction = false
+                guard currentItem?.id == targetId else { return }
                 sharePayload = SharePayload(fileURL: url)
             }
         } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
             await MainActor.run {
                 isBusyAction = false
-                showToast("分享失败: \(error.localizedDescription)")
+                if currentItem?.id == targetId {
+                    showToast("分享失败: \(error.localizedDescription)")
+                }
             }
         }
     }
@@ -2062,7 +2196,7 @@ struct OpenListFavoritesSheet: View {
         switch status {
         case "done", "done_readonly": return .green
         case "failed": return .red
-        case "waiting_pc": return .orange
+        case "waiting_pc", "retry_wait": return .orange
         default: return .blue
         }
     }
