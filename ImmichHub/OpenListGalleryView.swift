@@ -1540,10 +1540,13 @@ struct OpenListViewerView: View {
         prefetchTask?.cancel()
         let fileId = item.id
 
-        // Instant memory-cache check: distinguish already-loaded original vs thumb/preview placeholder
+        // Instant memory-cache check:
+        // - In LAN mode, NEVER flash the blurry 360px grid thumb on the main canvas (avoids visual jump & double VisionKit OCR);
+        //   only show already-cached original immediately, and use cachedSmall strictly for the soft blurred ambient backdrop.
+        // - In VPS mode, keep cachedSmall as instant placeholder before the 1080p preview arrives.
         let cachedOrig = OpenListAPI.shared.cachedOriginalImage(for: fileId)
         let cachedSmall = OpenListAPI.shared.cachedThumbOrPreviewImage(for: fileId)
-        let instantHit = cachedOrig ?? cachedSmall
+        let instantHit = settings.isOpenListLAN ? cachedOrig : (cachedOrig ?? cachedSmall)
 
         await MainActor.run {
             loadedImage = instantHit
@@ -1557,13 +1560,14 @@ struct OpenListViewerView: View {
         }
 
         if settings.isOpenListLAN {
-            // LAN mode: if original isn't already in RAM, fetch original DIRECTLY without serially blocking on preview!
+            // LAN mode: fetch crisp original DIRECTLY (0 thumb->original flash, 0 double layout/OCR!)
             if cachedOrig == nil {
                 await MainActor.run { isLoadingOriginal = true }
                 do {
                     let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "original", highPriority: true)
                     if Task.isCancelled { return }
                     await MainActor.run {
+                        guard currentItem?.id == fileId else { return }
                         loadedImage = orig
                         if ambientImage == nil { ambientImage = orig }
                         isShowingOriginal = true
@@ -1620,8 +1624,9 @@ struct OpenListViewerView: View {
             }
         }
 
-        // Prefetch upcoming photos AFTER current photo settles (cancellable on rapid swipe!)
-        let aheadCount = settings.isOpenListLAN ? 1 : 2
+        // Prefetch upcoming 2 photos AFTER current photo settles (cancellable on rapid swipe!)
+        // On LAN, preloading the next 2 originals in RAM makes consecutive swipe / delete / favorite 0ms instant!
+        let aheadCount = 2
         let nextMode = settings.isOpenListLAN ? "original" : "preview"
         let upcomingIds: [String] = (1...aheadCount).compactMap { offset in
             let idx = currentIndex + offset
