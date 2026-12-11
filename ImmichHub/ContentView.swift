@@ -910,6 +910,7 @@ struct SettingsSheet: View {
                             Text(p.title).tag(p.rawValue)
                         }
                     }
+                    Toggle("流动补齐（删/藏后自动末尾补新图）", isOn: $settings.olRollingRefill)
                     TextField("VPS 网盘服务地址 (例: http://host:port)", text: $settings.olVPSURL)
                         .keyboardType(.URL)
                         .autocorrectionDisabled()

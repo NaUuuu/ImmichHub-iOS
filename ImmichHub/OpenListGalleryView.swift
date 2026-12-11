@@ -91,6 +91,8 @@ struct OpenListSpaceView: View {
     @State private var folders: [String] = []
     @State private var scanProgress: OpenListScanProgress?
     @State private var scanPollTask: Task<Void, Never>?
+    @State private var refillTask: Task<Void, Never>?
+    @State private var isRefilling = false
 
     @State private var refreshToken = 0
     @State private var errorMessage: String?
@@ -184,6 +186,7 @@ struct OpenListSpaceView: View {
         }
         .onDisappear {
             scanPollTask?.cancel()
+            refillTask?.cancel()
         }
         .fullScreenCover(isPresented: $viewerOpen) {
             OpenListViewerView(
@@ -297,6 +300,19 @@ struct OpenListSpaceView: View {
                     }
                 }
                 Divider()
+                Button {
+                    Haptics.light()
+                    settings.olRollingRefill.toggle()
+                    showToast(settings.olRollingRefill ? "已开启流动补齐：删/藏后自动末尾补新图" : "已关闭流动补齐")
+                    if settings.olRollingRefill { scheduleRollingRefill() }
+                } label: {
+                    HStack {
+                        Label("流动补齐（自动末尾补新图）", systemImage: "infinity")
+                        if settings.olRollingRefill {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
                 Button {
                     Haptics.light()
                     showFolderPicker = true
@@ -817,6 +833,7 @@ struct OpenListSpaceView: View {
             if randomItems.isEmpty { viewerOpen = false }
             else if viewerIndex >= randomItems.count { viewerIndex = randomItems.count - 1 }
         }
+        scheduleRollingRefill()
         Task {
             do {
                 let res = try await OpenListAPI.shared.softDelete(settings: settings, ids: [item.id])
@@ -836,6 +853,7 @@ struct OpenListSpaceView: View {
             if randomItems.isEmpty { viewerOpen = false }
             else if viewerIndex >= randomItems.count { viewerIndex = randomItems.count - 1 }
         }
+        scheduleRollingRefill()
         Task {
             do {
                 let pend = try await OpenListAPI.shared.favorite(settings: settings, id: item.id)
@@ -847,6 +865,41 @@ struct OpenListSpaceView: View {
             } catch {
                 await MainActor.run { showToast("收藏失败: \(error.localizedDescription)") }
             }
+        }
+    }
+
+    private func scheduleRollingRefill() {
+        guard settings.olRollingRefill else { return }
+        let target = max(10, settings.randomCount)
+        guard randomItems.count < target else { return }
+        refillTask?.cancel()
+        refillTask = Task {
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            if Task.isCancelled { return }
+            await performRollingRefill()
+        }
+    }
+
+    private func performRollingRefill() async {
+        guard settings.olRollingRefill, !isRefilling else { return }
+        let target = max(10, settings.randomCount)
+        let needed = target - randomItems.count
+        guard needed > 0 else { return }
+        let existingIds = randomItems.map { $0.id }
+        await MainActor.run { isRefilling = true }
+        defer { Task { @MainActor in isRefilling = false } }
+        do {
+            let fresh = try await OpenListAPI.shared.fetchRandom(settings: settings, count: needed, exclude: existingIds)
+            if Task.isCancelled || fresh.isEmpty { return }
+            await MainActor.run {
+                let seen = Set(randomItems.map { $0.id })
+                let toAppend = fresh.filter { !seen.contains($0.id) }
+                if !toAppend.isEmpty {
+                    randomItems.append(contentsOf: toAppend)
+                }
+            }
+        } catch {
+            // Silent background refill failure; user can continue screening seamlessly
         }
     }
 
@@ -1437,8 +1490,10 @@ struct OpenListViewerView: View {
     private func loadCurrentPhoto() async {
         guard let item = currentItem else { return }
         let fileId = item.id
+        let instantHit = OpenListAPI.shared.cachedImmediateImage(for: fileId)
         await MainActor.run {
-            loadedImage = nil
+            loadedImage = instantHit
+            if let hit = instantHit { ambientImage = hit }
             loadFailed = false
             isShowingOriginal = false
             isLoadingOriginal = false
@@ -1481,12 +1536,16 @@ struct OpenListViewerView: View {
             await MainActor.run { loadFailed = true }
         }
 
-        // Step 3: Prefetch ONLY 1 next photo (next original on LAN, next preview on VPS) for instant triage!
-        if currentIndex + 1 < items.count {
-            let nextId = items[currentIndex + 1].id
-            let nextMode = settings.isOpenListLAN ? "original" : "preview"
-            Task.detached(priority: .utility) { [settings] in
-                _ = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: nextId, mode: nextMode, highPriority: false)
+        // Step 3: Prefetch upcoming photos (1 original ahead on LAN; 2 previews ahead on VPS for instant screening!)
+        let aheadCount = settings.isOpenListLAN ? 1 : 2
+        let nextMode = settings.isOpenListLAN ? "original" : "preview"
+        for offset in 1...aheadCount {
+            let idx = currentIndex + offset
+            if idx < items.count {
+                let nextId = items[idx].id
+                Task.detached(priority: .utility) { [settings] in
+                    _ = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: nextId, mode: nextMode, highPriority: false)
+                }
             }
         }
     }
@@ -1515,25 +1574,41 @@ struct OpenListViewerView: View {
         guard let item = currentItem, !isBusyAction else { return }
         Haptics.light()
         isBusyAction = true
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-            visualRotation += (angle == 90 ? 90 : -90)
+        // Optimistically rotate locally in 0ms so user sees immediate result while server stages & syncs in background!
+        if let curImg = loadedImage {
+            let deg: CGFloat = (angle == 90) ? 90 : -90
+            let localRotated = curImg.rotatedByDegrees(deg)
+            await MainActor.run {
+                loadedImage = localRotated
+                ambientImage = localRotated
+                visualRotation = 0
+                OpenListAPI.shared.seedImageCache(for: item.id, image: localRotated)
+            }
+        } else {
+            await MainActor.run {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                    visualRotation += (angle == 90 ? 90 : -90)
+                }
+            }
         }
-        showToast("正在旋转网盘原图…")
         do {
             let res = try await OpenListAPI.shared.rotate(settings: settings, id: item.id, angle: angle)
             await MainActor.run {
+                if let curImg = loadedImage, let nid = res.new_id {
+                    OpenListAPI.shared.seedImageCache(for: nid, image: curImg)
+                }
                 if let updated = res.item {
                     onItemReplaced(item.id, updated)
                 }
                 visualRotation = 0
-                reloadNonce += 1
                 isBusyAction = false
                 Haptics.success()
-                showToast("原图旋转已同步")
+                showToast("已即时旋转（后台静默同步网盘）")
             }
         } catch {
             await MainActor.run {
                 visualRotation = 0
+                reloadNonce += 1
                 isBusyAction = false
                 showToast("旋转失败: \(error.localizedDescription)")
             }
@@ -1542,6 +1617,11 @@ struct OpenListViewerView: View {
 
     private func openEditor() async {
         guard let item = currentItem else { return }
+        if isShowingOriginal, let cur = loadedImage {
+            editorSourceImage = cur
+            showEditor = true
+            return
+        }
         isBusyAction = true
         showToast("正在加载原图进入裁剪…")
         do {
@@ -1567,6 +1647,18 @@ struct OpenListViewerView: View {
     private func saveEditedResult(item: OpenListItem, data: Data, saveAsNew: Bool, isPNG: Bool) async {
         let stem = (item.displayName as NSString).deletingPathExtension
         let filename = "\(stem.isEmpty ? item.id : stem).\(isPNG ? "png" : "jpg")"
+        let localEditedImg = UIImage(data: data)
+
+        // Instant zero-wait optimistic display: seed local cache & viewer immediately!
+        if !saveAsNew, let img = localEditedImg {
+            await MainActor.run {
+                loadedImage = img
+                ambientImage = img
+                isShowingOriginal = true
+                OpenListAPI.shared.seedImageCache(for: item.id, image: img)
+            }
+        }
+
         do {
             let res = try await OpenListAPI.shared.uploadEdited(
                 settings: settings,
@@ -1579,15 +1671,26 @@ struct OpenListViewerView: View {
             await MainActor.run {
                 Haptics.success()
                 if let updated = res.item {
+                    if let img = localEditedImg {
+                        OpenListAPI.shared.seedImageCache(for: updated.id, image: img)
+                    }
                     if saveAsNew {
                         let newIdx = onItemInserted(currentIndex, updated)
                         currentIndex = newIdx
-                        reloadNonce += 1
-                        showToast("已另存到网盘，已进入新图浏览")
+                        if let img = localEditedImg {
+                            loadedImage = img
+                            ambientImage = img
+                            isShowingOriginal = true
+                        }
+                        showToast("已即时另存新图（后台静默上传网盘）")
                     } else {
                         onItemReplaced(item.id, updated)
-                        reloadNonce += 1
-                        showToast("裁剪已替换网盘原图")
+                        if let img = localEditedImg {
+                            loadedImage = img
+                            ambientImage = img
+                            isShowingOriginal = true
+                        }
+                        showToast("裁剪已即时生效（后台静默替换网盘）")
                     }
                 } else {
                     reloadNonce += 1
@@ -1596,6 +1699,7 @@ struct OpenListViewerView: View {
             }
         } catch {
             await MainActor.run {
+                reloadNonce += 1
                 showToast("保存失败: \(error.localizedDescription)")
             }
         }

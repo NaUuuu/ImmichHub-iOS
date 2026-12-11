@@ -340,6 +340,7 @@ final class HubSettings: ObservableObject {
     @AppStorage("olVPSURL") var olVPSURL: String = ""
     @AppStorage("olVPSToken") var olVPSToken: String = ""
     @AppStorage("olTrashTTLMinutes") var olTrashTTLMinutes: Int = 15
+    @AppStorage("olRollingRefill") var olRollingRefill: Bool = true
 
     // Live active resolved endpoint for HubServer mode
     @Published var activeRoute: ActiveRouteKind = .discovering

@@ -36,7 +36,7 @@ final class OpenListAPI: @unchecked Sendable {
         let vpsCfg = URLSessionConfiguration.default
         vpsCfg.timeoutIntervalForRequest = 60
         vpsCfg.timeoutIntervalForResource = 150
-        vpsCfg.httpMaximumConnectionsPerHost = 6
+        vpsCfg.httpMaximumConnectionsPerHost = 8
         vpsCfg.waitsForConnectivity = true
         self.vpsSession = URLSession(configuration: vpsCfg)
 
@@ -162,6 +162,23 @@ final class OpenListAPI: @unchecked Sendable {
         }
     }
 
+    /// Immediately seeds memory cache with a locally edited UIImage so switching back to the viewer/grid
+    /// shows the cropped/rotated result in 0ms without flashing or re-downloading!
+    func seedImageCache(for id: String, image: UIImage) {
+        let buster = String(Int(Date().timeIntervalSince1970 * 1000))
+        busterLock.lock()
+        cacheBusters[id] = buster
+        busterLock.unlock()
+        let cost = max(1, Int(image.size.width * image.size.height * image.scale * image.scale * 4))
+        for mode in ["thumb", "preview", "original"] {
+            let key = "\(mode)|\(id)|\(buster)"
+            let plainKey = "\(mode)|\(id)"
+            let cache = (mode == "original") ? originalCache : imageCache
+            cache.setObject(image, forKey: key as NSString, cost: cost)
+            cache.setObject(image, forKey: plainKey as NSString, cost: cost)
+        }
+    }
+
     func clearCache() {
         imageCache.removeAllObjects()
         originalCache.removeAllObjects()
@@ -216,6 +233,18 @@ final class OpenListAPI: @unchecked Sendable {
             if total <= diskCacheTargetBytes { break }
             if (try? fm.removeItem(at: u)) != nil { total -= sz }
         }
+    }
+
+    func cachedImmediateImage(for fileId: String) -> UIImage? {
+        let buster = cacheBuster(for: fileId)
+        for c in ["original", "preview", "thumb"] {
+            let key = buster.isEmpty ? "\(c)|\(fileId)" : "\(c)|\(fileId)|\(buster)"
+            let cache = (c == "original") ? originalCache : imageCache
+            if let hit = cache.object(forKey: key as NSString) {
+                return hit
+            }
+        }
+        return nil
     }
 
     private func cachedUIImage(for fileId: String, mode: String, buster: String) -> UIImage? {
@@ -361,8 +390,15 @@ final class OpenListAPI: @unchecked Sendable {
         }
     }
 
-    func fetchRandom(settings: HubSettings, count: Int) async throws -> [OpenListItem] {
-        let req = try makeRequest(settings: settings, path: "/api/openlist/random?count=\(count)", method: "GET", timeout: 20)
+    func fetchRandom(settings: HubSettings, count: Int, exclude: [String] = []) async throws -> [OpenListItem] {
+        if exclude.isEmpty {
+            let req = try makeRequest(settings: settings, path: "/api/openlist/random?count=\(count)", method: "GET", timeout: 20)
+            let (data, resp) = try await performDataRequest(req, using: session(for: settings), priority: URLSessionTask.highPriority)
+            return try decodeJSON([OpenListItem].self, data: data, response: resp)
+        }
+        var req = try makeRequest(settings: settings, path: "/api/openlist/random", method: "POST", timeout: 20)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["count": count, "exclude": exclude])
         let (data, resp) = try await performDataRequest(req, using: session(for: settings), priority: URLSessionTask.highPriority)
         return try decodeJSON([OpenListItem].self, data: data, response: resp)
     }
