@@ -22,6 +22,9 @@ final class OpenListAPI: @unchecked Sendable {
 
     private let lanSession: URLSession
     private let vpsSession: URLSession
+    // Dedicated express-lane sessions for active Viewer photo / Share / Crop so foreground NEVER queues behind grid tiles!
+    private let lanPrioritySession: URLSession
+    private let vpsPrioritySession: URLSession
     private let imageCache = NSCache<NSString, UIImage>()
     private let originalCache = NSCache<NSString, UIImage>()
     private let rawOrigCache = NSCache<NSString, RawMediaBox>()
@@ -40,16 +43,30 @@ final class OpenListAPI: @unchecked Sendable {
         let lanCfg = URLSessionConfiguration.default
         lanCfg.timeoutIntervalForRequest = 60
         lanCfg.timeoutIntervalForResource = 180
-        lanCfg.httpMaximumConnectionsPerHost = 12
+        lanCfg.httpMaximumConnectionsPerHost = 10
         lanCfg.waitsForConnectivity = true
         self.lanSession = URLSession(configuration: lanCfg)
 
         let vpsCfg = URLSessionConfiguration.default
         vpsCfg.timeoutIntervalForRequest = 60
         vpsCfg.timeoutIntervalForResource = 150
-        vpsCfg.httpMaximumConnectionsPerHost = 8
+        vpsCfg.httpMaximumConnectionsPerHost = 6
         vpsCfg.waitsForConnectivity = true
         self.vpsSession = URLSession(configuration: vpsCfg)
+
+        let lanPrioCfg = URLSessionConfiguration.default
+        lanPrioCfg.timeoutIntervalForRequest = 60
+        lanPrioCfg.timeoutIntervalForResource = 180
+        lanPrioCfg.httpMaximumConnectionsPerHost = 6
+        lanPrioCfg.waitsForConnectivity = true
+        self.lanPrioritySession = URLSession(configuration: lanPrioCfg)
+
+        let vpsPrioCfg = URLSessionConfiguration.default
+        vpsPrioCfg.timeoutIntervalForRequest = 60
+        vpsPrioCfg.timeoutIntervalForResource = 150
+        vpsPrioCfg.httpMaximumConnectionsPerHost = 4
+        vpsPrioCfg.waitsForConnectivity = true
+        self.vpsPrioritySession = URLSession(configuration: vpsPrioCfg)
 
         imageCache.countLimit = 260
         imageCache.totalCostLimit = 56 * 1024 * 1024
@@ -65,8 +82,11 @@ final class OpenListAPI: @unchecked Sendable {
         self.diskCacheDir = dir
     }
 
-    private func session(for settings: HubSettings) -> URLSession {
-        settings.isOpenListVPS ? vpsSession : lanSession
+    private func session(for settings: HubSettings, highPriority: Bool = false) -> URLSession {
+        if highPriority {
+            return settings.isOpenListVPS ? vpsPrioritySession : lanPrioritySession
+        }
+        return settings.isOpenListVPS ? vpsSession : lanSession
     }
 
     private func makeRequest(settings: HubSettings, path: String, method: String = "GET", timeout: TimeInterval = 30) throws -> URLRequest {
@@ -439,7 +459,7 @@ final class OpenListAPI: @unchecked Sendable {
 
         let key = buster.isEmpty ? "\(mode)|\(fileId)" : "\(mode)|\(fileId)|\(buster)"
         let priority = highPriority ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
-        let sess = session(for: settings)
+        let sess = session(for: settings, highPriority: highPriority)
 
         let entry: InFlightEntry = inFlightLock.withLock {
             if let existing = inFlight[key] {
@@ -571,7 +591,7 @@ final class OpenListAPI: @unchecked Sendable {
             if Task.isCancelled { throw CancellationError() }
             do {
                 let req = try makeRequest(settings: settings, path: path, method: "GET", timeout: 150)
-                let (data, resp) = try await performDataRequest(req, using: session(for: settings), priority: URLSessionTask.highPriority)
+                let (data, resp) = try await performDataRequest(req, using: session(for: settings, highPriority: true), priority: URLSessionTask.highPriority)
                 if Task.isCancelled { throw CancellationError() }
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
                     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
