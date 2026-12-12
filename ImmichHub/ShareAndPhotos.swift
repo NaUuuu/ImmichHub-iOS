@@ -4,7 +4,17 @@ import Photos
 
 struct SharePayload: Identifiable {
     let id = UUID()
-    let fileURL: URL
+    let fileURLs: [URL]
+
+    var fileURL: URL { fileURLs.first! }
+
+    init(fileURL: URL) {
+        self.fileURLs = [fileURL]
+    }
+
+    init(fileURLs: [URL]) {
+        self.fileURLs = fileURLs
+    }
 }
 
 struct ActivityView: UIViewControllerRepresentable {

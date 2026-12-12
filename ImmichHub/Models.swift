@@ -110,12 +110,14 @@ struct TrashActionResponse: Codable {
 enum AppSpace: String, CaseIterable, Identifiable {
     case immich = "immich"
     case openlist = "openlist"
+    case downloads = "downloads"
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .immich: return "Immich"
-        case .openlist: return "网盘筛选"
+        case .openlist: return "网盘"
+        case .downloads: return "下载"
         }
     }
 }

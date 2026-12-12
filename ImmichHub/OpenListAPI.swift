@@ -25,6 +25,8 @@ final class OpenListAPI: @unchecked Sendable {
     // Dedicated express-lane sessions for active Viewer photo / Share / Crop so foreground NEVER queues behind grid tiles!
     private let lanPrioritySession: URLSession
     private let vpsPrioritySession: URLSession
+    // Dedicated API control session so softDelete / favorite / random / trash NEVER stall behind slow image sockets!
+    private let apiSession: URLSession
     private let imageCache = NSCache<NSString, UIImage>()
     private let originalCache = NSCache<NSString, UIImage>()
     private let rawOrigCache = NSCache<NSString, RawMediaBox>()
@@ -67,6 +69,13 @@ final class OpenListAPI: @unchecked Sendable {
         vpsPrioCfg.httpMaximumConnectionsPerHost = 4
         vpsPrioCfg.waitsForConnectivity = true
         self.vpsPrioritySession = URLSession(configuration: vpsPrioCfg)
+
+        let apiCfg = URLSessionConfiguration.default
+        apiCfg.timeoutIntervalForRequest = 25
+        apiCfg.timeoutIntervalForResource = 150
+        apiCfg.httpMaximumConnectionsPerHost = 8
+        apiCfg.waitsForConnectivity = true
+        self.apiSession = URLSession(configuration: apiCfg)
 
         imageCache.countLimit = 260
         imageCache.totalCostLimit = 56 * 1024 * 1024
@@ -448,7 +457,7 @@ final class OpenListAPI: @unchecked Sendable {
 
         let maxPixelSize: Int
         switch mode {
-        case "thumb": maxPixelSize = 600
+        case "thumb": maxPixelSize = 720
         case "preview": maxPixelSize = 2048
         default: maxPixelSize = 3840
         }
@@ -470,11 +479,11 @@ final class OpenListAPI: @unchecked Sendable {
                 var path = "/api/openlist/media/\(fileId)?mode=\(mode)"
                 if !buster.isEmpty { path += "&t=\(buster)" }
                 var lastErr: Error = HubAPIError.invalidImage
-                let backoffsNs: [UInt64] = [500_000_000, 1_500_000_000]
-                for attempt in 0..<3 {
+                let backoffsNs: [UInt64] = [1_200_000_000]
+                for attempt in 0..<2 {
                     if Task.isCancelled { throw CancellationError() }
                     do {
-                        let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: mode == "original" ? 120 : 75)
+                        let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: mode == "original" ? 120 : 65)
                         let (data, resp) = try await self.performDataRequest(req, using: sess, priority: priority)
                         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
                             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -625,18 +634,18 @@ final class OpenListAPI: @unchecked Sendable {
         return img
     }
 
-    // MARK: - API Calls
+    // MARK: - API Calls (Dedicated apiSession -> NEVER blocked by grid image downloads!)
 
     func health(settings: HubSettings) async throws -> OpenListHealthResponse {
         let req = try makeRequest(settings: settings, path: "/api/openlist/health", method: "GET", timeout: 10)
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON(OpenListHealthResponse.self, data: data, response: resp)
     }
 
     func browse(settings: HubSettings, path: String) async throws -> OpenListBrowseResponse {
         let q = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "%2F"
         let req = try makeRequest(settings: settings, path: "/api/openlist/browse?path=\(q)", method: "GET", timeout: 45)
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON(OpenListBrowseResponse.self, data: data, response: resp)
     }
 
@@ -644,7 +653,7 @@ final class OpenListAPI: @unchecked Sendable {
         var req = try makeRequest(settings: settings, path: "/api/openlist/folders", method: "POST", timeout: 25)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["folders": folders, "scan": scan])
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON(OpenListHealthResponse.self, data: data, response: resp)
     }
 
@@ -652,7 +661,7 @@ final class OpenListAPI: @unchecked Sendable {
         var req = try makeRequest(settings: settings, path: "/api/openlist/scan", method: "POST", timeout: 15)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["refresh": refresh])
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 300 {
             throw HubAPIError.httpError(http.statusCode, Self.extractDetail(from: data) ?? "启动扫描失败")
         }
@@ -661,13 +670,13 @@ final class OpenListAPI: @unchecked Sendable {
     func fetchRandom(settings: HubSettings, count: Int, exclude: [String] = []) async throws -> [OpenListItem] {
         if exclude.isEmpty {
             let req = try makeRequest(settings: settings, path: "/api/openlist/random?count=\(count)", method: "GET", timeout: 20)
-            let (data, resp) = try await performDataRequest(req, using: session(for: settings), priority: URLSessionTask.highPriority)
+            let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
             return try decodeJSON([OpenListItem].self, data: data, response: resp)
         }
         var req = try makeRequest(settings: settings, path: "/api/openlist/random", method: "POST", timeout: 20)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["count": count, "exclude": exclude])
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings), priority: URLSessionTask.highPriority)
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON([OpenListItem].self, data: data, response: resp)
     }
 
@@ -675,14 +684,14 @@ final class OpenListAPI: @unchecked Sendable {
         var req = try makeRequest(settings: settings, path: "/api/openlist/delete", method: "POST", timeout: 15)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["ids": ids])
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON(OpenListDeleteResponse.self, data: data, response: resp)
     }
 
     func fetchTrash(settings: HubSettings, countOnly: Bool = false) async throws -> OpenListTrashResponse {
         let suffix = countOnly ? "?count_only=1" : ""
         let req = try makeRequest(settings: settings, path: "/api/openlist/trash\(suffix)", method: "GET", timeout: 15)
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON(OpenListTrashResponse.self, data: data, response: resp)
     }
 
@@ -690,7 +699,7 @@ final class OpenListAPI: @unchecked Sendable {
         var req = try makeRequest(settings: settings, path: "/api/openlist/trash/restore", method: "POST", timeout: 20)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["ids": ids])
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON(OpenListRestoreResponse.self, data: data, response: resp)
     }
 
@@ -698,7 +707,7 @@ final class OpenListAPI: @unchecked Sendable {
         var req = try makeRequest(settings: settings, path: "/api/openlist/trash/purge", method: "POST", timeout: 60)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["ids": all ? [] : ids, "all": all])
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON(OpenListDeleteResponse.self, data: data, response: resp)
     }
 
@@ -706,7 +715,7 @@ final class OpenListAPI: @unchecked Sendable {
         var req = try makeRequest(settings: settings, path: "/api/openlist/trash/ttl", method: "POST", timeout: 15)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["minutes": minutes])
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 300 {
             throw HubAPIError.httpError(http.statusCode, Self.extractDetail(from: data) ?? "保存失败")
         }
@@ -716,7 +725,7 @@ final class OpenListAPI: @unchecked Sendable {
         var req = try makeRequest(settings: settings, path: "/api/openlist/favorite", method: "POST", timeout: 15)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["id": id])
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         struct FavResp: Codable { var ok: Bool?; var pending_favorites: Int? }
         let out = try decodeJSON(FavResp.self, data: data, response: resp)
         return out.pending_favorites ?? 0
@@ -724,23 +733,33 @@ final class OpenListAPI: @unchecked Sendable {
 
     func fetchFavorites(settings: HubSettings) async throws -> OpenListFavoritesResponse {
         let req = try makeRequest(settings: settings, path: "/api/openlist/favorites", method: "GET", timeout: 15)
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON(OpenListFavoritesResponse.self, data: data, response: resp)
     }
 
     func retryFavorites(settings: HubSettings) async throws {
         let req = try makeRequest(settings: settings, path: "/api/openlist/favorites/retry", method: "POST", timeout: 15)
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 300 {
             throw HubAPIError.httpError(http.statusCode, Self.extractDetail(from: data) ?? "重试失败")
         }
+    }
+
+    func clearFavorites(settings: HubSettings, id: String? = nil) async throws -> Int {
+        var req = try makeRequest(settings: settings, path: "/api/openlist/favorites/clear", method: "POST", timeout: 15)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["id": id ?? ""])
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
+        struct ClearResp: Codable { var ok: Bool?; var removed: Int? }
+        let out = try decodeJSON(ClearResp.self, data: data, response: resp)
+        return out.removed ?? 0
     }
 
     func rotate(settings: HubSettings, id: String, angle: Int) async throws -> OpenListEditResponse {
         var req = try makeRequest(settings: settings, path: "/api/openlist/rotate", method: "POST", timeout: 120)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["id": id, "angle": angle])
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         let out = try decodeJSON(OpenListEditResponse.self, data: data, response: resp)
         bumpCacheBuster(for: id)
         if let nid = out.new_id { bumpCacheBuster(for: nid) }
@@ -770,7 +789,7 @@ final class OpenListAPI: @unchecked Sendable {
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
         req.httpBody = body
 
-        let (data, resp) = try await performDataRequest(req, using: session(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         let out = try decodeJSON(OpenListEditResponse.self, data: data, response: resp)
         bumpCacheBuster(for: id)
         if let nid = out.new_id { bumpCacheBuster(for: nid) }

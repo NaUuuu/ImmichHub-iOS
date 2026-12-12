@@ -846,21 +846,39 @@ struct OpenListSpaceView: View {
     }
 
     private func deleteRandomItem(_ item: OpenListItem) {
+        let prevIndex = randomItems.firstIndex(where: { $0.id == item.id })
         randomItems.removeAll { $0.id == item.id }
         if viewerOpen && !viewerIsTrash {
             if randomItems.isEmpty { viewerOpen = false }
             else if viewerIndex >= randomItems.count { viewerIndex = randomItems.count - 1 }
         }
         scheduleRollingRefill()
+        let s = settings
         Task {
-            do {
-                let res = try await OpenListAPI.shared.softDelete(settings: settings, ids: [item.id])
-                await MainActor.run {
-                    trashTotal = res.trash_count ?? (trashTotal + 1)
-                    showToast("已暂存回收站（\(res.trash_ttl_minutes ?? settings.olTrashTTLMinutes) 分钟后彻底删）")
+            var lastErr: Error?
+            let backoffs: [UInt64] = [600_000_000, 1_500_000_000]
+            for attempt in 0..<3 {
+                do {
+                    let res = try await OpenListAPI.shared.softDelete(settings: s, ids: [item.id])
+                    await MainActor.run {
+                        trashTotal = res.trash_count ?? (trashTotal + 1)
+                        showToast("已暂存回收站（\(res.trash_ttl_minutes ?? s.olTrashTTLMinutes) 分钟后彻底删）")
+                    }
+                    return
+                } catch {
+                    lastErr = error
+                    if attempt < backoffs.count {
+                        try? await Task.sleep(nanoseconds: backoffs[attempt])
+                    }
                 }
-            } catch {
-                await MainActor.run { showToast("删除失败: \(error.localizedDescription)") }
+            }
+            // All retries failed: restore the item back into the list so it NEVER silently vanishes without entering Trash!
+            await MainActor.run {
+                if !randomItems.contains(where: { $0.id == item.id }) {
+                    let pos = min(prevIndex ?? 0, randomItems.count)
+                    randomItems.insert(item, at: pos)
+                }
+                showToast("移入回收站失败（已还原）: \(lastErr?.localizedDescription ?? "网络异常")")
             }
         }
     }
@@ -889,10 +907,14 @@ struct OpenListSpaceView: View {
     private func scheduleRollingRefill() {
         guard settings.olRollingRefill else { return }
         let target = max(10, settings.randomCount)
-        guard randomItems.count < target else { return }
+        let needed = target - randomItems.count
+        guard needed > 0 else { return }
+        // Batch rolling refills (at least 5 missing or running low) with 750ms debounce so rapid 1/s screening
+        // doesn't spam /random & trigger 123Pan rate limits!
+        if needed < 5 && randomItems.count > 15 { return }
         refillTask?.cancel()
         refillTask = Task {
-            try? await Task.sleep(nanoseconds: 220_000_000)
+            try? await Task.sleep(nanoseconds: 750_000_000)
             if Task.isCancelled { return }
             await performRollingRefill()
         }
@@ -1178,7 +1200,7 @@ struct OpenListViewerView: View {
             cancelPendingAction()
         }
         .sheet(item: $sharePayload) { payload in
-            ActivityView(activityItems: [payload.fileURL])
+            ActivityView(activityItems: payload.fileURLs)
         }
         .sheet(isPresented: $showOCRTextSheet) {
             NavigationStack {
@@ -1330,12 +1352,25 @@ struct OpenListViewerView: View {
             }
 
             Button {
+                launchPhotoAction { await downloadOriginalLocally() }
+            } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 42, height: 42)
+                    .contentShape(Circle())
+                    .liquidGlassCircle()
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(isBusyAction)
+
+            Button {
                 launchPhotoAction { await shareOriginal() }
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 42, height: 42)
                     .contentShape(Circle())
                     .liquidGlassCircle()
             }
@@ -1382,6 +1417,12 @@ struct OpenListViewerView: View {
                 }
 
                 Divider()
+
+                Button {
+                    launchPhotoAction { await downloadOriginalLocally() }
+                } label: {
+                    Label("下载到本地 (离线管理)", systemImage: "arrow.down.circle")
+                }
 
                 Button {
                     launchPhotoAction { await saveOriginalToPhotos() }
@@ -1933,6 +1974,52 @@ struct OpenListViewerView: View {
         }
     }
 
+    private func downloadOriginalLocally() async {
+        guard let item = currentItem else { return }
+        let targetId = item.id
+        let pendingRot = localRawRotateTask
+        let cached = OpenListAPI.shared.hasCachedOriginalData(for: targetId) || (pendingRot != nil)
+        await MainActor.run {
+            isBusyAction = true
+            if !cached { showToast("正在下载网盘原图到本地…") }
+        }
+        do {
+            let data: Data
+            let mime: String
+            if let rotTask = pendingRot, let pair = await rotTask.value {
+                (data, mime) = pair
+            } else {
+                (data, mime) = try await OpenListAPI.shared.fetchOriginalData(settings: settings, fileId: targetId)
+            }
+            if Task.isCancelled {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
+            _ = try await LocalDownloadsManager.shared.saveDownload(
+                data: data,
+                suggestedName: item.displayName,
+                mime: mime,
+                source: "网盘"
+            )
+            await MainActor.run {
+                isBusyAction = false
+                Haptics.success()
+                showToast("已下载到「下载」管理（离线可用）")
+            }
+        } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
+            await MainActor.run {
+                isBusyAction = false
+                if currentItem?.id == targetId {
+                    showToast("下载失败: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     private func saveOriginalToPhotos() async {
         guard let item = currentItem else { return }
         let targetId = item.id
@@ -2210,25 +2297,40 @@ struct OpenListFavoritesSheet: View {
                             .foregroundColor(.secondary)
                     }
                 } else {
-                    List(items) { task in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(task.name)
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(task.statusLabel)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundColor(statusColor(task.status))
+                    List {
+                        ForEach(items) { task in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(task.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(task.statusLabel)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(statusColor(task.status))
+                                }
+                                if let err = task.last_err, !err.isEmpty {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                        .lineLimit(2)
+                                }
                             }
-                            if let err = task.last_err, !err.isEmpty {
-                                Text(err)
-                                    .font(.caption2)
-                                    .foregroundColor(.orange)
-                                    .lineLimit(2)
+                            .padding(.vertical, 2)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                if task.status != "uploading" {
+                                    Button(role: .destructive) {
+                                        Task {
+                                            _ = try? await OpenListAPI.shared.clearFavorites(settings: settings, id: task.id)
+                                            await load()
+                                            onChanged()
+                                        }
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                }
                             }
                         }
-                        .padding(.vertical, 2)
                     }
                     .listStyle(.plain)
                 }
@@ -2239,7 +2341,16 @@ struct OpenListFavoritesSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItemGroup(placement: .confirmationAction) {
+                    if items.contains(where: { $0.status == "done" || $0.status == "done_readonly" || $0.status == "failed" }) {
+                        Button("清空记录") {
+                            Task {
+                                _ = try? await OpenListAPI.shared.clearFavorites(settings: settings)
+                                await load()
+                                onChanged()
+                            }
+                        }
+                    }
                     Button("立即重试") {
                         Task {
                             try? await OpenListAPI.shared.retryFavorites(settings: settings)

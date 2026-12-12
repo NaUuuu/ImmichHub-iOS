@@ -332,7 +332,7 @@ final class HubAPI: @unchecked Sendable {
         let variant = variantFor(settings: settings, kind: kind)
         let maxPixelSize: Int
         switch kind {
-        case "thumb": maxPixelSize = 600
+        case "thumb": maxPixelSize = 720
         case "preview": maxPixelSize = 2048
         default: maxPixelSize = 3840 // 4K Ultra-HD viewing cap: 3x Retina sharp on iPhone 14 Plus without 200MB RAM spikes!
         }

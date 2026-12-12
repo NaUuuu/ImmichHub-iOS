@@ -7,6 +7,7 @@ enum MainTab: String {
 
 struct ContentView: View {
     @EnvironmentObject var settings: HubSettings
+    @ObservedObject private var downloads = LocalDownloadsManager.shared
     @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage("appSpace") private var appSpaceRaw: String = AppSpace.immich.rawValue
@@ -53,9 +54,12 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
-            // Main Space Switcher (Immich vs OpenList Cloud Screening)
+            // Main Space Switcher (Immich | OpenList Cloud Screening | Offline Downloads)
             if appSpace == .openlist {
                 OpenListSpaceView(onOpenSettings: { showSettings = true })
+                    .environmentObject(settings)
+            } else if appSpace == .downloads {
+                DownloadsSpaceView(onOpenSettings: { showSettings = true })
                     .environmentObject(settings)
             } else {
                 // Main Grid Scroll Area (Immich)
@@ -111,12 +115,13 @@ struct ContentView: View {
                 }
             }
 
-            // Floating Bottom Liquid Glass Space Switcher (Immich | 网盘筛选)
+            // Floating Bottom Liquid Glass Space Switcher (Immich | 网盘 | 下载)
             VStack {
                 Spacer()
                 HStack(spacing: 3) {
                     spacePillButton(title: "Immich", icon: "photo.on.rectangle.angled", space: .immich)
-                    spacePillButton(title: "网盘筛选", icon: "icloud", space: .openlist)
+                    spacePillButton(title: "网盘", icon: "icloud", space: .openlist)
+                    spacePillButton(title: "下载", icon: "arrow.down.circle", space: .downloads, badge: downloads.items.count)
                 }
                 .padding(4)
                 .liquidGlassCapsule()
@@ -299,7 +304,7 @@ struct ContentView: View {
         }
     }
 
-    private func spacePillButton(title: String, icon: String, space: AppSpace) -> some View {
+    private func spacePillButton(title: String, icon: String, space: AppSpace, badge: Int = 0) -> some View {
         let isActive = appSpace == space
         return Button {
             Haptics.light()
@@ -307,14 +312,21 @@ struct ContentView: View {
                 appSpaceRaw = space.rawValue
             }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4.5) {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
+                if badge > 0 {
+                    Text("\(badge)")
+                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(.white.opacity(isActive ? 0.26 : 0.14), in: Capsule())
+                }
             }
             .foregroundColor(isActive ? .white : .white.opacity(0.62))
-            .padding(.horizontal, 15)
+            .padding(.horizontal, 13)
             .frame(height: 36)
             .background(
                 isActive ? AnyShapeStyle(.white.opacity(0.22)) : AnyShapeStyle(.clear),

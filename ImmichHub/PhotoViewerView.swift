@@ -191,7 +191,7 @@ struct PhotoViewerView: View {
             cancelPendingAction()
         }
         .sheet(item: $sharePayload) { payload in
-            ActivityView(activityItems: [payload.fileURL])
+            ActivityView(activityItems: payload.fileURLs)
         }
         .sheet(isPresented: $showOCRTextSheet) {
             OCRTextSheet(text: recognizedText)
@@ -332,6 +332,20 @@ struct PhotoViewerView: View {
                 .transition(.scale.combined(with: .opacity))
             }
 
+            // Quick Download Original to Offline Downloads Manager
+            Button {
+                launchPhotoAction { await downloadOriginalLocally() }
+            } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 42, height: 42)
+                    .contentShape(Circle())
+                    .liquidGlassCircle()
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(isBusyAction)
+
             // Quick Share Original Circle
             Button {
                 launchPhotoAction { await shareOriginal() }
@@ -339,7 +353,7 @@ struct PhotoViewerView: View {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 42, height: 42)
                     .contentShape(Circle())
                     .liquidGlassCircle()
             }
@@ -372,6 +386,12 @@ struct PhotoViewerView: View {
                     } label: {
                         Label(trashCount > 0 ? "进入回收站 (\(trashCount))" : "进入回收站", systemImage: "clock.arrow.circlepath")
                     }
+                }
+
+                Button {
+                    launchPhotoAction { await downloadOriginalLocally() }
+                } label: {
+                    Label("下载到本地 (离线管理)", systemImage: "arrow.down.circle")
                 }
 
                 Button {
@@ -800,6 +820,46 @@ struct PhotoViewerView: View {
                 isBusyAction = false
                 if currentAsset?.id == targetId {
                     showToast("获取原图失败: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func downloadOriginalLocally() async {
+        guard let asset = currentAsset else { return }
+        let targetId = asset.id
+        Haptics.light()
+        let cached = HubAPI.shared.hasCachedOriginalData(for: targetId)
+        await MainActor.run {
+            isBusyAction = true
+            if !cached { showToast("正在下载原图到本地…") }
+        }
+        do {
+            let (data, mime) = try await HubAPI.shared.fetchImageData(settings: settings, assetId: targetId, kind: "original")
+            if Task.isCancelled {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
+            _ = try await LocalDownloadsManager.shared.saveDownload(
+                data: data,
+                suggestedName: asset.displayName,
+                mime: mime,
+                source: "Immich"
+            )
+            await MainActor.run {
+                isBusyAction = false
+                Haptics.success()
+                showToast("已下载到「下载」管理（离线可用）")
+            }
+        } catch {
+            if isCancelledError(error) {
+                await MainActor.run { isBusyAction = false }
+                return
+            }
+            await MainActor.run {
+                isBusyAction = false
+                if currentAsset?.id == targetId {
+                    showToast("下载失败: \(error.localizedDescription)")
                 }
             }
         }

@@ -758,6 +758,12 @@ struct PhotoMattingSheet: View {
             // Export / Save Menu
             Menu {
                 Button {
+                    Task { await downloadCutoutLocally() }
+                } label: {
+                    Label(effectiveExportBgHex.isEmpty ? "下载透明 PNG 到本地管理" : "下载含底色 PNG 到本地管理", systemImage: "arrow.down.circle")
+                }
+
+                Button {
                     Task { await saveCutoutToPhotos() }
                 } label: {
                     Label(effectiveExportBgHex.isEmpty ? "保存透明 PNG 到相册" : "保存含底色 PNG 到相册", systemImage: "arrow.down.to.line")
@@ -1180,6 +1186,46 @@ struct PhotoMattingSheet: View {
             Haptics.light()
         } catch {
             showToast(error.localizedDescription)
+        }
+        isBusy = false
+    }
+
+    private func downloadCutoutLocally() async {
+        guard let sid = sessionId, !isBusy else { return }
+        isBusy = true
+        let bg = effectiveExportBgHex
+        statusText = bg.isEmpty ? "生成无损透明 PNG…" : "生成含底色 PNG…"
+        do {
+            let pngData: Data
+            if isOpenList {
+                pngData = try await OpenListAPI.shared.mattingExportPNG(
+                    settings: settings,
+                    sessionId: sid,
+                    fileId: asset.id,
+                    name: asset.displayName,
+                    bgColor: bg
+                )
+            } else {
+                pngData = try await HubAPI.shared.mattingExportPNG(
+                    settings: settings,
+                    sessionId: sid,
+                    assetId: asset.id,
+                    name: asset.displayName,
+                    bgColor: bg
+                )
+            }
+            _ = try await LocalDownloadsManager.shared.saveDownload(
+                data: pngData,
+                suggestedName: exportFilename,
+                mime: "image/png",
+                source: "去背 PNG"
+            )
+            Haptics.success()
+            statusText = "已下载到本地管理"
+            showToast("已下载到「下载」管理（离线可用）")
+        } catch {
+            statusText = "下载失败"
+            showToast("下载失败: \(error.localizedDescription)")
         }
         isBusy = false
     }
