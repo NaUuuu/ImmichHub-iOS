@@ -479,8 +479,8 @@ final class OpenListAPI: @unchecked Sendable {
                 var path = "/api/openlist/media/\(fileId)?mode=\(mode)"
                 if !buster.isEmpty { path += "&t=\(buster)" }
                 var lastErr: Error = HubAPIError.invalidImage
-                let backoffsNs: [UInt64] = [1_200_000_000]
-                for attempt in 0..<2 {
+                let backoffsNs: [UInt64] = [900_000_000, 2_200_000_000]
+                for attempt in 0..<3 {
                     if Task.isCancelled { throw CancellationError() }
                     do {
                         let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: mode == "original" ? 120 : 65)

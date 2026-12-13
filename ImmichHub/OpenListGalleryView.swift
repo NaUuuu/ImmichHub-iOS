@@ -13,6 +13,7 @@ struct OpenListAsyncImage: View {
     @EnvironmentObject var settings: HubSettings
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var loadedKey = ""
 
     var body: some View {
         ZStack {
@@ -47,13 +48,18 @@ struct OpenListAsyncImage: View {
     }
 
     private func load() async {
+        let curKey = "\(fileId)|\(mode)|\(reloadToken)"
+        // If this tile is already loaded for the current fileId/mode/token, don't flash or re-fetch on route updates!
+        if image != nil && loadedKey == curKey {
+            return
+        }
         failed = false
         do {
-            // OpenListAPI.fetchImage already performs up to 3 automatic retries with backoff (and fast-fails 404).
             let img = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: mode)
             if Task.isCancelled { return }
             await MainActor.run {
                 self.image = img
+                self.loadedKey = curKey
                 self.failed = false
             }
         } catch {
@@ -96,6 +102,7 @@ struct OpenListSpaceView: View {
     @State private var isRefilling = false
 
     @State private var refreshToken = 0
+    @State private var hasInitialized = false
     @State private var errorMessage: String?
     @State private var toastMessage: String?
 
@@ -115,11 +122,13 @@ struct OpenListSpaceView: View {
 
     var body: some View {
         ZStack {
-            if subTab == .random {
-                randomGridView
-            } else {
-                trashGridView
-            }
+            // Keep both Random & Trash grids mounted so switching 网盘 <-> 回收 never reloads or loses scroll position!
+            randomGridView
+                .opacity(subTab == .random ? 1 : 0)
+                .allowsHitTesting(subTab == .random)
+            trashGridView
+                .opacity(subTab == .trash ? 1 : 0)
+                .allowsHitTesting(subTab == .trash)
 
             // Top Blur Shield
             VStack(spacing: 0) {
@@ -179,11 +188,24 @@ struct OpenListSpaceView: View {
             }
         }
         .task {
+            guard !hasInitialized else { return }
+            hasInitialized = true
             NetworkRouteManager.shared.setOLRouteChangedCallback {
-                Task { await refreshAll() }
+                // Route switch (LAN <-> VPS) keeps already-loaded photos intact; only auto-load if list is empty!
+                Task {
+                    await refreshHealth()
+                    if randomItems.isEmpty {
+                        await loadRandom()
+                    }
+                    startScanPollerIfNeeded()
+                }
             }
             await NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
-            await refreshAll()
+            await refreshHealth()
+            if randomItems.isEmpty {
+                await loadRandom()
+            }
+            startScanPollerIfNeeded()
         }
         .onDisappear {
             scanPollTask?.cancel()
@@ -298,7 +320,10 @@ struct OpenListSpaceView: View {
                         settings.olRoutePreference = pref
                         Task {
                             await NetworkRouteManager.shared.resolveOpenListRoute(settings: settings, force: true)
-                            await refreshAll()
+                            await refreshHealth()
+                            if randomItems.isEmpty {
+                                await loadRandom()
+                            }
                         }
                     } label: {
                         HStack {

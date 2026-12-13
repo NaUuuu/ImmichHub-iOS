@@ -10,6 +10,7 @@ struct AsyncAssetImage: View {
     @State private var image: UIImage?
     @State private var failed = false
     @State private var retryNonce = 0
+    @State private var loadedKey = ""
 
     var body: some View {
         GeometryReader { geo in
@@ -53,11 +54,17 @@ struct AsyncAssetImage: View {
     }
 
     private func load() async {
+        let curKey = "\(assetId)-\(kind)-\(refreshToken)"
+        // If already loaded for this asset & token, keep it displayed without re-fetching on route updates!
+        if image != nil && loadedKey == curKey {
+            return
+        }
         // Fast path: already in memory cache -> display synchronously with zero flash
         if let cached = HubAPI.shared.cachedImage(settings: settings, assetId: assetId, kind: kind) {
             await MainActor.run {
                 self.failed = false
                 self.image = cached
+                self.loadedKey = curKey
             }
             return
         }
@@ -66,7 +73,10 @@ struct AsyncAssetImage: View {
         do {
             let loaded = try await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: kind, highPriority: false)
             if !Task.isCancelled {
-                await MainActor.run { self.image = loaded }
+                await MainActor.run {
+                    self.image = loaded
+                    self.loadedKey = curKey
+                }
             }
         } catch {
             if Task.isCancelled { return }
@@ -75,7 +85,10 @@ struct AsyncAssetImage: View {
             if kind == "thumb", !settings.isExternalDataSaver,
                let fallback = try? await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: "preview", highPriority: false),
                !Task.isCancelled {
-                await MainActor.run { self.image = fallback }
+                await MainActor.run {
+                    self.image = fallback
+                    self.loadedKey = curKey
+                }
                 return
             }
             if !Task.isCancelled {

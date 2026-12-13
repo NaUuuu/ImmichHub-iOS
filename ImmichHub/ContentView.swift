@@ -12,6 +12,8 @@ struct ContentView: View {
 
     @AppStorage("appSpace") private var appSpaceRaw: String = AppSpace.immich.rawValue
     @State private var activeTab: MainTab = .random
+    @State private var hasMountedOpenList = false
+    @State private var hasLoadedImmichOnce = false
 
     private var appSpace: AppSpace {
         get { AppSpace(rawValue: appSpaceRaw) ?? .immich }
@@ -54,21 +56,17 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
-            // Main Space Switcher (Immich | OpenList Cloud Screening | Offline Downloads)
-            if appSpace == .openlist {
-                OpenListSpaceView(onOpenSettings: { showSettings = true })
-                    .environmentObject(settings)
-            } else if appSpace == .downloads {
-                DownloadsSpaceView(onOpenSettings: { showSettings = true })
-                    .environmentObject(settings)
-            } else {
-                // Main Grid Scroll Area (Immich)
+            // Keep all 3 spaces mounted in a ZStack so switching Immich / 网盘 / 下载 NEVER destroys state or re-fetches!
+            // Immich Space
+            ZStack {
+                // Keep Random & Trash grids mounted too so switching tabs preserves scroll position & images
                 ZStack {
-                    if activeTab == .random {
-                        randomGridView
-                    } else {
-                        trashGridView
-                    }
+                    randomGridView
+                        .opacity(activeTab == .random ? 1 : 0)
+                        .allowsHitTesting(activeTab == .random)
+                    trashGridView
+                        .opacity(activeTab == .trash ? 1 : 0)
+                        .allowsHitTesting(activeTab == .trash)
                 }
 
                 // Progressive Top Status-Bar Blur Shield (iOS 27 Glass Depth)
@@ -114,6 +112,25 @@ struct ContentView: View {
                     }
                 }
             }
+            .opacity(appSpace == .immich ? 1 : 0)
+            .allowsHitTesting(appSpace == .immich)
+            .zIndex(appSpace == .immich ? 1 : 0)
+
+            // OpenList Cloud Screening Space (lazily mounted on first visit, then kept alive until app exits!)
+            if hasMountedOpenList || appSpace == .openlist {
+                OpenListSpaceView(onOpenSettings: { showSettings = true })
+                    .environmentObject(settings)
+                    .opacity(appSpace == .openlist ? 1 : 0)
+                    .allowsHitTesting(appSpace == .openlist)
+                    .zIndex(appSpace == .openlist ? 1 : 0)
+            }
+
+            // Offline Downloads Space (always mounted, zero network cost)
+            DownloadsSpaceView(onOpenSettings: { showSettings = true })
+                .environmentObject(settings)
+                .opacity(appSpace == .downloads ? 1 : 0)
+                .allowsHitTesting(appSpace == .downloads)
+                .zIndex(appSpace == .downloads ? 1 : 0)
 
             // Floating Bottom Liquid Glass Space Switcher (Immich | 网盘 | 下载)
             VStack {
@@ -127,32 +144,53 @@ struct ContentView: View {
                 .liquidGlassCapsule()
                 .padding(.bottom, 10)
             }
+            .zIndex(10)
         }
         .preferredColorScheme(.dark)
         .task {
+            if appSpace == .openlist {
+                hasMountedOpenList = true
+            }
             NetworkRouteManager.shared.startMonitoring(settings: settings) {
+                // Route switch (LAN <-> External) keeps already-loaded photos intact; only auto-load if list is empty!
                 Task {
-                    await loadRandom()
+                    if randomAssets.isEmpty && appSpace == .immich {
+                        await loadRandom()
+                    }
                     await refreshTrashCount()
                 }
             }
             async let r1: Void = NetworkRouteManager.shared.resolveBestRoute(settings: settings)
             async let r2: Void = NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
             _ = await (r1, r2)
-            await loadRandom()
+            if appSpace == .immich && !hasLoadedImmichOnce {
+                hasLoadedImmichOnce = true
+                await loadRandom()
+            }
             await refreshTrashCount()
+        }
+        .onChange(of: appSpaceRaw) { _ in
+            if appSpace == .openlist {
+                hasMountedOpenList = true
+            } else if appSpace == .immich && randomAssets.isEmpty && !hasLoadedImmichOnce {
+                hasLoadedImmichOnce = true
+                Task {
+                    await loadRandom()
+                    await refreshTrashCount()
+                }
+            }
         }
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .active {
+                // Returning from background NEVER wipes the current batch — only silently checks route & loads if empty!
                 Task {
-                    let prev = settings.activeResolvedURL
                     async let r1: Void = NetworkRouteManager.shared.resolveBestRoute(settings: settings)
                     async let r2: Void = NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
                     _ = await (r1, r2)
-                    if settings.activeResolvedURL != prev || randomAssets.isEmpty {
+                    if appSpace == .immich && randomAssets.isEmpty {
                         await loadRandom()
-                        await refreshTrashCount()
                     }
+                    await refreshTrashCount()
                 }
             }
         }
@@ -183,7 +221,9 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings) {
             SettingsSheet(onSaved: {
                 Task {
-                    await loadRandom()
+                    if randomAssets.isEmpty && appSpace == .immich {
+                        await loadRandom()
+                    }
                     await refreshTrashCount()
                 }
             })
