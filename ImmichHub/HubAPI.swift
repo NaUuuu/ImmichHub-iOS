@@ -38,6 +38,21 @@ final class HubAPI: @unchecked Sendable {
 
     private let session: URLSession
     private let wanSession: URLSession
+    private let apiSession: URLSession
+    private let classifyCacheLock = NSLock()
+    private var _cachedClassifyCategories: [ClassifyCategoryItem] = []
+
+    var cachedClassifyCategories: [ClassifyCategoryItem] {
+        classifyCacheLock.lock()
+        defer { classifyCacheLock.unlock() }
+        return _cachedClassifyCategories
+    }
+
+    private func setCachedClassifyCategories(_ items: [ClassifyCategoryItem]) {
+        classifyCacheLock.lock()
+        _cachedClassifyCategories = items
+        classifyCacheLock.unlock()
+    }
     private let imageCache = NSCache<NSString, UIImage>()
     private let originalCache = NSCache<NSString, UIImage>()
     private let rawOrigCache = NSCache<NSString, RawOrigBox>()
@@ -70,6 +85,14 @@ final class HubAPI: @unchecked Sendable {
         wanCfg.waitsForConnectivity = true
         wanCfg.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 32 * 1024 * 1024)
         self.wanSession = URLSession(configuration: wanCfg)
+
+        // Dedicated lightweight JSON API session: never queued behind large 4K image downloads or neighbor prefetches!
+        let apiCfg = URLSessionConfiguration.ephemeral
+        apiCfg.timeoutIntervalForRequest = 15
+        apiCfg.timeoutIntervalForResource = 30
+        apiCfg.httpMaximumConnectionsPerHost = 6
+        apiCfg.waitsForConnectivity = true
+        self.apiSession = URLSession(configuration: apiCfg)
 
         imageCache.countLimit = 280
         imageCache.totalCostLimit = 56 * 1024 * 1024
@@ -321,12 +344,16 @@ final class HubAPI: @unchecked Sendable {
         }
     }
 
-    // MARK: - Smart Classification & Synced Category Filtering
+    // MARK: - Smart Classification & Synced Category Filtering (Dedicated Fast apiSession)
     func fetchClassifyStatus(settings: HubSettings) async throws -> ClassifyStatusResponse {
         let req = try makeRequest(settings: settings, path: "/api/classify/status")
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings), priority: URLSessionTask.defaultPriority)
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
-        return try JSONDecoder().decode(ClassifyStatusResponse.self, from: data)
+        let decoded = try JSONDecoder().decode(ClassifyStatusResponse.self, from: data)
+        if !decoded.categories.isEmpty {
+            setCachedClassifyCategories(decoded.categories)
+        }
+        return decoded
     }
 
     func updateClassifyFilter(settings: HubSettings, include: [String], exclude: [String], matchMode: String = "smart") async throws -> ClassifyFilterUpdateResponse {
@@ -336,7 +363,7 @@ final class HubAPI: @unchecked Sendable {
             method: "POST",
             jsonBody: ["include": include, "exclude": exclude, "match_mode": matchMode]
         )
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings), priority: URLSessionTask.highPriority)
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
         return try JSONDecoder().decode(ClassifyFilterUpdateResponse.self, from: data)
     }
@@ -349,7 +376,7 @@ final class HubAPI: @unchecked Sendable {
             method: "POST",
             jsonBody: ["include": include, "exclude": exclude, "match_mode": matchMode]
         )
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings), priority: URLSessionTask.defaultPriority)
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
         return try JSONDecoder().decode(PreviewResp.self, from: data).match_count
     }
@@ -360,13 +387,13 @@ final class HubAPI: @unchecked Sendable {
         if let v = enableDynamic { body["enable_dynamic"] = v }
         if let v = autoClassifyNew { body["auto_classify_new"] = v }
         let req = try makeRequest(settings: settings, path: "/api/classify/settings", method: "POST", jsonBody: body)
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
     }
 
     func toggleClassifyCategory(settings: HubSettings, id: String, enabled: Bool) async throws {
         let req = try makeRequest(settings: settings, path: "/api/classify/category/toggle", method: "POST", jsonBody: ["id": id, "enabled": enabled])
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
     }
 
@@ -374,25 +401,25 @@ final class HubAPI: @unchecked Sendable {
         var body: [String: Any] = ["mode": mode]
         if limit > 0 { body["limit"] = limit }
         let req = try makeRequest(settings: settings, path: "/api/classify/scan/start", method: "POST", jsonBody: body)
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
     }
 
     func pauseClassifyScan(settings: HubSettings) async throws {
         let req = try makeRequest(settings: settings, path: "/api/classify/scan/pause", method: "POST", jsonBody: [:])
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
     }
 
     func syncClassifyImmichTags(settings: HubSettings, forceAll: Bool = true) async throws {
         let req = try makeRequest(settings: settings, path: "/api/classify/sync-tags", method: "POST", jsonBody: ["force_all": forceAll])
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
     }
 
     func fetchAssetCategories(settings: HubSettings, assetId: String) async throws -> AssetClassifyInfo {
         let req = try makeRequest(settings: settings, path: "/api/classify/asset/\(assetId)")
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
         return try JSONDecoder().decode(AssetClassifyInfo.self, from: data)
     }
@@ -404,7 +431,7 @@ final class HubAPI: @unchecked Sendable {
             method: "POST",
             jsonBody: ["categories": categories, "lock": lock]
         )
-        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings), priority: URLSessionTask.highPriority)
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)
         let out = try JSONDecoder().decode(AssetClassifyUpdateResponse.self, from: data)
         return out.info

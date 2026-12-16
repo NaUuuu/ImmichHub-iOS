@@ -815,58 +815,114 @@ struct ClassifyManageSheet: View {
     }
 }
 
-// MARK: - Single-Asset Manual Category Correction Sheet
+// MARK: - Single-Asset Manual Category Correction Sheet (Instant FlowTagLayout + Live Refresh)
 
 struct AssetCategoryEditorSheet: View {
     @EnvironmentObject var settings: HubSettings
     @Environment(\.dismiss) private var dismiss
 
     let assetId: String
-    let allCategories: [ClassifyCategoryItem]
-    let initialSelected: [String]
     var onSaved: (AssetClassifyInfo) -> Void
 
-    @State private var selected: Set<String> = []
+    @State private var categories: [ClassifyCategoryItem]
+    @State private var selected: Set<String>
+    @State private var hasUserEdited = false
+    @State private var isLoading = false
     @State private var isSaving = false
+    @State private var searchText = ""
+
+    private let editorGroups: [(String, String)] = [
+        ("style", "画风（单选）"),
+        ("rating", "安全分级（单选）"),
+        ("nsfw", "NSFW 具体内容"),
+        ("content", "内容与服饰主题"),
+        ("dynamic", "动态发现标签"),
+        ("custom", "自定义分类"),
+    ]
+
+    init(
+        assetId: String,
+        initialCategories: [ClassifyCategoryItem],
+        initialSelected: [String],
+        onSaved: @escaping (AssetClassifyInfo) -> Void
+    ) {
+        self.assetId = assetId
+        self.onSaved = onSaved
+        _categories = State(initialValue: initialCategories)
+        _selected = State(initialValue: Set(initialSelected))
+    }
+
+    private var filteredCategories: [ClassifyCategoryItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return categories.filter { cat in
+            let visible = cat.enabled || selected.contains(cat.id)
+            guard visible else { return false }
+            if q.isEmpty { return true }
+            return cat.name.lowercased().contains(q) || cat.id.lowercased().contains(q)
+        }
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                let groups: [(String, String)] = [
-                    ("style", "画风（单选）"),
-                    ("rating", "安全分级（单选）"),
-                    ("nsfw", "NSFW 具体内容"),
-                    ("content", "内容与服饰主题"),
-                    ("dynamic", "动态发现标签"),
-                    ("custom", "自定义分类"),
-                ]
-                ForEach(groups, id: \.0) { grp, title in
-                    let items = allCategories.filter { $0.group == grp && ($0.enabled || selected.contains($0.id)) }
-                    if !items.isEmpty {
-                        Section(title) {
-                            ForEach(items) { cat in
-                                Button {
-                                    toggle(cat)
-                                } label: {
-                                    HStack {
-                                        Text(cat.name)
-                                            .foregroundColor(.primary)
-                                        Spacer()
-                                        if selected.contains(cat.id) {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundColor(.blue)
-                                        } else {
-                                            Image(systemName: "circle")
-                                                .foregroundColor(.secondary.opacity(0.5))
+            VStack(spacing: 0) {
+                // Quick search bar
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13))
+                        .foregroundColor(.white.opacity(0.5))
+                    TextField("搜索分类…", text: $searchText)
+                        .font(.system(size: 14))
+                        .foregroundColor(.white)
+                        .autocorrectionDisabled()
+                    if !searchText.isEmpty {
+                        Button { searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundColor(.white.opacity(0.45))
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
+
+                if categories.isEmpty && isLoading {
+                    Spacer()
+                    ProgressView("加载分类…")
+                        .tint(.white)
+                        .foregroundColor(.white.opacity(0.75))
+                    Spacer()
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            let list = filteredCategories
+                            ForEach(editorGroups, id: \.0) { grp, title in
+                                let items = list.filter { $0.group == grp }
+                                if !items.isEmpty {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text(title)
+                                            .font(.system(size: 12.5, weight: .bold))
+                                            .foregroundColor(.white.opacity(0.65))
+                                        FlowTagLayout(spacing: 7, rowSpacing: 7) {
+                                            ForEach(items) { cat in
+                                                editorTagChip(cat)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 20)
                     }
                 }
             }
-            .navigationTitle("修正图片分类")
+            .background(Color(white: 0.08).ignoresSafeArea())
+            .navigationTitle("修正图片分类 (\(selected.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -880,17 +936,68 @@ struct AssetCategoryEditorSheet: View {
                     .fontWeight(.semibold)
                 }
             }
-            .onAppear {
-                selected = Set(initialSelected)
+            .task {
+                isLoading = categories.isEmpty
+                async let statusTask: ClassifyStatusResponse? = categories.isEmpty
+                    ? (try? await HubAPI.shared.fetchClassifyStatus(settings: settings))
+                    : nil
+                async let assetTask: AssetClassifyInfo? = try? await HubAPI.shared.fetchAssetCategories(settings: settings, assetId: assetId)
+
+                let (stResp, assetInfo) = await (statusTask, assetTask)
+                await MainActor.run {
+                    isLoading = false
+                    if let cats = stResp?.categories, !cats.isEmpty {
+                        categories = cats
+                    }
+                    if let info = assetInfo, !hasUserEdited {
+                        selected = Set(info.categories.map { $0.id })
+                    }
+                }
             }
         }
         .preferredColorScheme(.dark)
     }
 
+    private func editorTagChip(_ cat: ClassifyCategoryItem) -> some View {
+        let isOn = selected.contains(cat.id)
+        let bg: Color = {
+            if isOn { return Color.blue.opacity(0.86) }
+            if cat.id == "rating:nsfw" { return Color.red.opacity(0.16) }
+            if cat.id == "rating:suggestive" { return Color.orange.opacity(0.15) }
+            return Color.white.opacity(0.10)
+        }()
+        let border: Color = {
+            if isOn { return Color.blue }
+            if cat.id == "rating:nsfw" { return Color.red.opacity(0.45) }
+            if cat.id == "rating:suggestive" { return Color.orange.opacity(0.40) }
+            return Color.white.opacity(0.16)
+        }()
+
+        return Button {
+            toggle(cat)
+        } label: {
+            HStack(spacing: 5) {
+                if isOn {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                }
+                Text(cat.name)
+                    .font(.system(size: 13.5, weight: isOn ? .semibold : .medium))
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(bg, in: Capsule())
+            .overlay(Capsule().strokeBorder(border, lineWidth: 0.8))
+        }
+        .buttonStyle(.plain)
+    }
+
     private func toggle(_ cat: ClassifyCategoryItem) {
         Haptics.light()
+        hasUserEdited = true
         if !selected.contains(cat.id) && (cat.group == "style" || cat.group == "rating") {
-            for other in allCategories where other.group == cat.group {
+            for other in categories where other.group == cat.group {
                 selected.remove(other.id)
             }
         }

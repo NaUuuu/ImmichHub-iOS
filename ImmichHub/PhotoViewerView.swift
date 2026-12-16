@@ -13,6 +13,13 @@ private struct ImmichMattingSession: Identifiable {
     let preview: UIImage?
 }
 
+private struct ImmichAssetCatSession: Identifiable {
+    let id = UUID()
+    let assetId: String
+    let categories: [ClassifyCategoryItem]
+    let initialSelected: [String]
+}
+
 struct PhotoViewerView: View {
     @Binding var items: [AssetItem]
     @Binding var currentIndex: Int
@@ -50,8 +57,7 @@ struct PhotoViewerView: View {
     @State private var pendingActionTask: Task<Void, Never>?
     @State private var showPermDeleteAlert = false
     @State private var assetCats: AssetClassifyInfo?
-    @State private var allClassifyCats: [ClassifyCategoryItem] = []
-    @State private var showAssetCatEditor = false
+    @State private var catEditorSession: ImmichAssetCatSession?
 
     private var currentAsset: AssetItem? {
         guard currentIndex >= 0 && currentIndex < items.count else { return nil }
@@ -191,14 +197,20 @@ struct PhotoViewerView: View {
             recognizedText = ""
             highlightLiveText = false
             loadFailed = false
-            assetCats = nil
             await loadCurrentImage()
-            if settings.mode == .hubServer, let aid = currentAsset?.id {
-                if let info = try? await HubAPI.shared.fetchAssetCategories(settings: settings, assetId: aid) {
-                    await MainActor.run {
-                        if currentAsset?.id == aid {
-                            assetCats = info
-                        }
+        }
+        .task(id: currentAsset?.id ?? "") {
+            assetCats = nil
+            guard settings.mode == .hubServer, let aid = currentAsset?.id else { return }
+            // Fetch asset categories immediately on dedicated apiSession — never blocked by 4K image download!
+            async let assetInfoTask = try? HubAPI.shared.fetchAssetCategories(settings: settings, assetId: aid)
+            if HubAPI.shared.cachedClassifyCategories.isEmpty {
+                _ = try? await HubAPI.shared.fetchClassifyStatus(settings: settings)
+            }
+            if let info = await assetInfoTask, !Task.isCancelled {
+                await MainActor.run {
+                    if currentAsset?.id == aid {
+                        assetCats = info
                     }
                 }
             }
@@ -215,18 +227,20 @@ struct PhotoViewerView: View {
         .sheet(isPresented: $showOCRTextSheet) {
             OCRTextSheet(text: recognizedText)
         }
-        .sheet(isPresented: $showAssetCatEditor) {
-            if let a = currentAsset {
-                AssetCategoryEditorSheet(
-                    assetId: a.id,
-                    allCategories: allClassifyCats,
-                    initialSelected: (assetCats?.categories ?? []).map { $0.id }
-                ) { updated in
+        .sheet(item: $catEditorSession) { session in
+            AssetCategoryEditorSheet(
+                assetId: session.assetId,
+                initialCategories: session.categories,
+                initialSelected: session.initialSelected
+            ) { updated in
+                if currentAsset?.id == updated.asset_id {
                     assetCats = updated
-                    showToast("已修正分类并锁定")
                 }
-                .environmentObject(settings)
+                showToast("已修正分类并锁定")
             }
+            .environmentObject(settings)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .fullScreenCover(item: $editorSession) { session in
             PhotoEditorSheet(sourceImage: session.image, assetName: session.asset.displayName) { editedData, saveAsNew, isPNG in
@@ -307,14 +321,13 @@ struct PhotoViewerView: View {
 
             Button {
                 Haptics.light()
-                Task {
-                    if let resp = try? await HubAPI.shared.fetchClassifyStatus(settings: settings) {
-                        await MainActor.run {
-                            allClassifyCats = resp.categories
-                            showAssetCatEditor = true
-                        }
-                    }
-                }
+                guard let aid = currentAsset?.id else { return }
+                // Present sheet INSTANTLY (0ms) with cached categories & current selection via .sheet(item:) — zero stale capture!
+                catEditorSession = ImmichAssetCatSession(
+                    assetId: aid,
+                    categories: HubAPI.shared.cachedClassifyCategories,
+                    initialSelected: (assetCats?.categories ?? []).map { $0.id }
+                )
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "tag")
