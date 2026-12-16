@@ -233,11 +233,13 @@ struct ContentView: View {
             .environmentObject(settings)
         }
         .sheet(isPresented: $showClassifySheet) {
-            ClassifyManageSheet(statusResp: $classifyResp) { updatedFilter, _ in
+            ClassifyFilterPickerSheet(statusResp: $classifyResp) { updatedFilter, _ in
                 lastFilterUpdatedAt = updatedFilter.updated_at
                 Task { await loadRandom() }
             }
             .environmentObject(settings)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheet(onSaved: {
@@ -430,89 +432,161 @@ struct ContentView: View {
         .buttonStyle(LiquidPressButtonStyle(scale: 0.95))
     }
 
-    // MARK: - Synced Horizontal Category Filter Bar (Desktop <-> iPhone)
+    // MARK: - Compact Synced Category Filter Bar (Pinned Active Selections + Half-Sheet Picker)
     private var categoryFilterBar: some View {
         let filter = classifyResp?.filter ?? .empty
-        let incSet = Set(filter.include)
-        let excSet = Set(filter.exclude)
-        let visibleCats = (classifyResp?.categories ?? []).filter {
-            $0.enabled && ($0.count > 0 || incSet.contains($0.id) || excSet.contains($0.id))
-        }
+        let allCats = classifyResp?.categories ?? []
+        let catMap = Dictionary(uniqueKeysWithValues: allCats.map { ($0.id, $0) })
+        let activeCount = filter.include.count + filter.exclude.count
         let isRunning = classifyResp?.status.running ?? false
         let totalCount = classifyResp?.status.total_assets ?? 0
 
+        // When no filter is active, show only top 5 high-frequency quick pills (style/rating prioritized) so bar stays sleek!
+        let quickPills: [ClassifyCategoryItem] = {
+            let enabled = allCats.filter { $0.enabled && $0.count > 0 }
+            let core = enabled.filter { $0.group == "style" || $0.group == "rating" }
+            let rest = enabled.filter { $0.group != "style" && $0.group != "rating" }
+            return Array((core + rest).prefix(5))
+        }()
+
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                // Primary Entry: Opens Half-Sheet Grouped Filter Picker
                 Button {
                     Haptics.light()
                     showClassifySheet = true
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isRunning ? "sparkles" : "tag.fill")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text(isRunning ? "识别中" : "分类")
-                            .font(.system(size: 12, weight: .semibold))
+                    HStack(spacing: 4.5) {
+                        Image(systemName: isRunning && !filter.isActive ? "sparkles" : "line.3.horizontal.decrease.circle.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        if filter.isActive {
+                            Text("筛选 (\(activeCount))")
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        } else if isRunning {
+                            Text("筛选 · 识别中")
+                                .font(.system(size: 12, weight: .semibold))
+                        } else {
+                            Text("筛选分类")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .opacity(0.75)
                     }
                     .foregroundColor(.white)
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .liquidGlassCapsule(tint: isRunning ? .blue.opacity(0.45) : .clear)
+                    .padding(.horizontal, 11)
+                    .frame(height: 31)
+                    .liquidGlassCapsule(tint: filter.isActive ? Color.blue.opacity(0.55) : (isRunning ? Color.blue.opacity(0.32) : .clear))
                 }
                 .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
 
-                // "全部" Pill
-                Button {
-                    Haptics.light()
-                    applySyncedCategoryFilter(include: [], exclude: [])
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("全部")
+                if filter.isActive {
+                    // Pinned Active Include Chips (Tap to Remove Immediately!)
+                    ForEach(filter.include, id: \.self) { cid in
+                        Button {
+                            Haptics.light()
+                            toggleCategory(cid, exclude: false)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text(catMap[cid]?.name ?? cid)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .opacity(0.8)
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 31)
+                            .liquidGlassCapsule(tint: Color.blue.opacity(0.62))
+                        }
+                        .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
+                    }
+
+                    // Pinned Active Exclude Chips (Tap to Remove Immediately!)
+                    ForEach(filter.exclude, id: \.self) { cid in
+                        Button {
+                            Haptics.light()
+                            toggleCategory(cid, exclude: true)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.system(size: 10.5))
+                                Text(catMap[cid]?.name ?? cid)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .strikethrough()
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .opacity(0.8)
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 31)
+                            .liquidGlassCapsule(tint: Color.red.opacity(0.56))
+                        }
+                        .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
+                    }
+
+                    // 1-Tap Clear All
+                    Button {
+                        Haptics.light()
+                        applySyncedCategoryFilter(include: [], exclude: [])
+                    } label: {
+                        Text("清空")
                             .font(.system(size: 12, weight: .semibold))
-                        if totalCount > 0 {
-                            Text("\(totalCount)")
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 10)
+                            .frame(height: 31)
+                            .liquidGlassCapsule()
+                    }
+                    .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
+                } else {
+                    // Idle state: "全部" + top 5 quick shortcuts
+                    Button {
+                        Haptics.light()
+                        applySyncedCategoryFilter(include: [], exclude: [])
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("全部")
+                                .font(.system(size: 12, weight: .semibold))
+                            if totalCount > 0 {
+                                Text("\(totalCount)")
+                                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                    .opacity(0.75)
+                            }
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .frame(height: 31)
+                        .liquidGlassCapsule(tint: Color.blue.opacity(0.52))
+                    }
+                    .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
+
+                    ForEach(quickPills) { cat in
+                        let tint: Color = cat.id == "rating:nsfw"
+                            ? Color.red.opacity(0.20)
+                            : (cat.id == "rating:suggestive" ? Color.orange.opacity(0.16) : .clear)
+                        HStack(spacing: 4) {
+                            Text(cat.name)
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("\(cat.count)")
                                 .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                                 .opacity(0.75)
                         }
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 30)
-                    .liquidGlassCapsule(tint: !filter.isActive ? Color.blue.opacity(0.55) : .clear)
-                }
-                .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
-
-                // Active categories sorted by image count DESC from server!
-                ForEach(visibleCats) { cat in
-                    let isInc = incSet.contains(cat.id)
-                    let isExc = excSet.contains(cat.id)
-                    let tint: Color = isInc
-                        ? Color.blue.opacity(0.60)
-                        : (isExc ? Color.red.opacity(0.50) : (cat.id == "rating:nsfw" ? Color.red.opacity(0.18) : .clear))
-
-                    HStack(spacing: 4) {
-                        if isExc {
-                            Image(systemName: "minus.circle.fill")
-                                .font(.system(size: 10.5))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .frame(height: 31)
+                        .liquidGlassCapsule(tint: tint)
+                        .contentShape(Capsule())
+                        .onTapGesture {
+                            Haptics.light()
+                            toggleCategory(cat.id, exclude: false)
                         }
-                        Text(cat.name)
-                            .font(.system(size: 12, weight: .semibold))
-                            .strikethrough(isExc)
-                        Text("\(cat.count)")
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .opacity(0.78)
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 30)
-                    .liquidGlassCapsule(tint: tint)
-                    .contentShape(Capsule())
-                    .onTapGesture {
-                        Haptics.light()
-                        toggleCategory(cat.id, exclude: false)
-                    }
-                    .onLongPressGesture(minimumDuration: 0.4) {
-                        Haptics.medium()
-                        toggleCategory(cat.id, exclude: true)
+                        .onLongPressGesture(minimumDuration: 0.38) {
+                            Haptics.medium()
+                            toggleCategory(cat.id, exclude: true)
+                        }
                     }
                 }
             }

@@ -341,6 +341,19 @@ final class HubAPI: @unchecked Sendable {
         return try JSONDecoder().decode(ClassifyFilterUpdateResponse.self, from: data)
     }
 
+    func previewClassifyFilter(settings: HubSettings, include: [String], exclude: [String], matchMode: String = "smart") async throws -> Int {
+        struct PreviewResp: Codable { var match_count: Int }
+        let req = try makeRequest(
+            settings: settings,
+            path: "/api/classify/filter/preview",
+            method: "POST",
+            jsonBody: ["include": include, "exclude": exclude, "match_mode": matchMode]
+        )
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings), priority: URLSessionTask.defaultPriority)
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode(PreviewResp.self, from: data).match_count
+    }
+
     func updateClassifySettings(settings: HubSettings, syncImmichTags: Bool? = nil, enableDynamic: Bool? = nil, autoClassifyNew: Bool? = nil) async throws {
         var body: [String: Any] = [:]
         if let v = syncImmichTags { body["sync_immich_tags"] = v }
