@@ -285,9 +285,9 @@ struct PhotoViewerView: View {
                             .liquidGlassCapsule()
                     } else {
                         ForEach(cats) { c in
-                            let tint: Color? = (c.id == "rating:nsfw" || c.group == "nsfw")
+                            let tint: Color = (c.id == "rating:nsfw" || c.group == "nsfw")
                                 ? Color.red.opacity(0.42)
-                                : (c.id == "rating:suggestive" ? Color.orange.opacity(0.38) : nil)
+                                : (c.id == "rating:suggestive" ? Color.orange.opacity(0.38) : .clear)
                             Text(c.displayName)
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(.white)

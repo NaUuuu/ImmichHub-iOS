@@ -344,7 +344,7 @@ struct AssetCategoryEditorSheet: View {
     }
 
     private func toggle(_ cat: ClassifyCategoryItem) {
-        Haptics.selection()
+        Haptics.light()
         if !selected.contains(cat.id) && (cat.group == "style" || cat.group == "rating") {
             for other in allCategories where other.group == cat.group {
                 selected.remove(other.id)

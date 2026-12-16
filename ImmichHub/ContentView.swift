@@ -456,7 +456,7 @@ struct ContentView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 10)
                     .frame(height: 30)
-                    .liquidGlassCapsule(tint: isRunning ? .blue.opacity(0.45) : nil)
+                    .liquidGlassCapsule(tint: isRunning ? .blue.opacity(0.45) : .clear)
                 }
                 .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
 
@@ -477,7 +477,7 @@ struct ContentView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 11)
                     .frame(height: 30)
-                    .liquidGlassCapsule(tint: !filter.isActive ? Color.blue.opacity(0.55) : nil)
+                    .liquidGlassCapsule(tint: !filter.isActive ? Color.blue.opacity(0.55) : .clear)
                 }
                 .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
 
@@ -485,9 +485,9 @@ struct ContentView: View {
                 ForEach(visibleCats) { cat in
                     let isInc = incSet.contains(cat.id)
                     let isExc = excSet.contains(cat.id)
-                    let tint: Color? = isInc
+                    let tint: Color = isInc
                         ? Color.blue.opacity(0.60)
-                        : (isExc ? Color.red.opacity(0.50) : (cat.id == "rating:nsfw" ? Color.red.opacity(0.18) : nil))
+                        : (isExc ? Color.red.opacity(0.50) : (cat.id == "rating:nsfw" ? Color.red.opacity(0.18) : .clear))
 
                     HStack(spacing: 4) {
                         if isExc {
@@ -507,7 +507,7 @@ struct ContentView: View {
                     .liquidGlassCapsule(tint: tint)
                     .contentShape(Capsule())
                     .onTapGesture {
-                        Haptics.selection()
+                        Haptics.light()
                         toggleCategory(cat.id, exclude: false)
                     }
                     .onLongPressGesture(minimumDuration: 0.4) {
