@@ -471,3 +471,92 @@ final class HubSettings: ObservableObject {
         return Self.normalizeURL(hubExternalURL)
     }
 }
+
+// MARK: - Smart Classification Models (Synced with Desktop Server)
+
+struct ClassifyCategoryItem: Identifiable, Hashable, Codable {
+    var id: String
+    var name: String
+    var group: String
+    var immich_tag: String?
+    var enabled: Bool
+    var is_builtin: Bool?
+    var count: Int
+}
+
+struct ClassifyFilterState: Codable, Equatable {
+    var include: [String]
+    var exclude: [String]
+    var match_mode: String
+    var updated_at: Int64
+
+    static let empty = ClassifyFilterState(include: [], exclude: [], match_mode: "smart", updated_at: 0)
+    var isActive: Bool { !include.isEmpty || !exclude.isEmpty }
+}
+
+struct ClassifySettingsState: Codable {
+    var sync_immich_tags: Bool
+    var enable_dynamic: Bool
+    var auto_classify_new: Bool
+    var filter: ClassifyFilterState?
+}
+
+struct ClassifyScanStatus: Codable {
+    var available: Bool
+    var avail_msg: String?
+    var running: Bool
+    var paused: Bool
+    var mode: String?
+    var provider: String?
+    var total_assets: Int
+    var classified: Int
+    var pending: Int
+    var manual_locked: Int
+    var unsynced_tags: Int
+    var session_done: Int
+    var session_total: Int
+    var speed_ips: Double
+    var eta_sec: Int
+    var last_error: String?
+    var tag_syncing: Bool?
+}
+
+struct ClassifyStatusResponse: Codable {
+    var status: ClassifyScanStatus
+    var settings: ClassifySettingsState
+    var filter: ClassifyFilterState
+    var match_count: Int
+    var categories: [ClassifyCategoryItem]
+}
+
+struct ClassifyFilterUpdateResponse: Codable {
+    var ok: Bool?
+    var filter: ClassifyFilterState
+    var match_count: Int
+}
+
+struct AssetCatScore: Identifiable, Hashable, Codable {
+    var id: String
+    var name: String?
+    var group: String?
+    var score: Double?
+    var source: String?
+
+    var displayName: String {
+        (name?.isEmpty == false) ? name! : id
+    }
+}
+
+struct AssetClassifyInfo: Codable {
+    var asset_id: String
+    var classified: Bool
+    var manual_lock: Bool
+    var immich_synced: Bool?
+    var classified_at: Int64?
+    var categories: [AssetCatScore]
+}
+
+struct AssetClassifyUpdateResponse: Codable {
+    var ok: Bool?
+    var info: AssetClassifyInfo
+}

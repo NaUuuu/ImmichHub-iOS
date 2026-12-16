@@ -321,6 +321,82 @@ final class HubAPI: @unchecked Sendable {
         }
     }
 
+    // MARK: - Smart Classification & Synced Category Filtering
+    func fetchClassifyStatus(settings: HubSettings) async throws -> ClassifyStatusResponse {
+        let req = try makeRequest(settings: settings, path: "/api/classify/status")
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings), priority: URLSessionTask.defaultPriority)
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode(ClassifyStatusResponse.self, from: data)
+    }
+
+    func updateClassifyFilter(settings: HubSettings, include: [String], exclude: [String], matchMode: String = "smart") async throws -> ClassifyFilterUpdateResponse {
+        let req = try makeRequest(
+            settings: settings,
+            path: "/api/classify/filter",
+            method: "POST",
+            jsonBody: ["include": include, "exclude": exclude, "match_mode": matchMode]
+        )
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings), priority: URLSessionTask.highPriority)
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode(ClassifyFilterUpdateResponse.self, from: data)
+    }
+
+    func updateClassifySettings(settings: HubSettings, syncImmichTags: Bool? = nil, enableDynamic: Bool? = nil, autoClassifyNew: Bool? = nil) async throws {
+        var body: [String: Any] = [:]
+        if let v = syncImmichTags { body["sync_immich_tags"] = v }
+        if let v = enableDynamic { body["enable_dynamic"] = v }
+        if let v = autoClassifyNew { body["auto_classify_new"] = v }
+        let req = try makeRequest(settings: settings, path: "/api/classify/settings", method: "POST", jsonBody: body)
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        try validateHTTP(resp, data)
+    }
+
+    func toggleClassifyCategory(settings: HubSettings, id: String, enabled: Bool) async throws {
+        let req = try makeRequest(settings: settings, path: "/api/classify/category/toggle", method: "POST", jsonBody: ["id": id, "enabled": enabled])
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        try validateHTTP(resp, data)
+    }
+
+    func startClassifyScan(settings: HubSettings, mode: String = "incremental", limit: Int = 0) async throws {
+        var body: [String: Any] = ["mode": mode]
+        if limit > 0 { body["limit"] = limit }
+        let req = try makeRequest(settings: settings, path: "/api/classify/scan/start", method: "POST", jsonBody: body)
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        try validateHTTP(resp, data)
+    }
+
+    func pauseClassifyScan(settings: HubSettings) async throws {
+        let req = try makeRequest(settings: settings, path: "/api/classify/scan/pause", method: "POST", jsonBody: [:])
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        try validateHTTP(resp, data)
+    }
+
+    func syncClassifyImmichTags(settings: HubSettings, forceAll: Bool = true) async throws {
+        let req = try makeRequest(settings: settings, path: "/api/classify/sync-tags", method: "POST", jsonBody: ["force_all": forceAll])
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        try validateHTTP(resp, data)
+    }
+
+    func fetchAssetCategories(settings: HubSettings, assetId: String) async throws -> AssetClassifyInfo {
+        let req = try makeRequest(settings: settings, path: "/api/classify/asset/\(assetId)")
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings))
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode(AssetClassifyInfo.self, from: data)
+    }
+
+    func updateAssetCategories(settings: HubSettings, assetId: String, categories: [String], lock: Bool = true) async throws -> AssetClassifyInfo {
+        let req = try makeRequest(
+            settings: settings,
+            path: "/api/classify/asset/\(assetId)",
+            method: "POST",
+            jsonBody: ["categories": categories, "lock": lock]
+        )
+        let (data, resp) = try await performDataRequest(req, using: activeSession(for: settings), priority: URLSessionTask.highPriority)
+        try validateHTTP(resp, data)
+        let out = try JSONDecoder().decode(AssetClassifyUpdateResponse.self, from: data)
+        return out.info
+    }
+
     // MARK: - Image Fetching (Cross-Route Disk Cache + Cancellation-Aware Coalescing + Priority)
     func fetchImage(settings: HubSettings, assetId: String, kind: String, highPriority: Bool = false) async throws -> UIImage {
         // 1. Memory cache hit (including higher-quality cached tier promotion)

@@ -38,6 +38,9 @@ struct ContentView: View {
     @State private var viewerIndex = 0
 
     @State private var showSettings = false
+    @State private var showClassifySheet = false
+    @State private var classifyResp: ClassifyStatusResponse?
+    @State private var lastFilterUpdatedAt: Int64 = 0
     @State private var showEmptyTrashAlert = false
     @State private var showDeleteSelectedAlert = false
 
@@ -91,6 +94,11 @@ struct ContentView: View {
                     topBar
                         .padding(.horizontal, 12)
                         .padding(.top, 6)
+
+                    if activeTab == .random && settings.mode == .hubServer {
+                        categoryFilterBar
+                            .padding(.top, 8)
+                    }
 
                     Spacer()
 
@@ -165,7 +173,10 @@ struct ContentView: View {
             _ = await (r1, r2)
             if appSpace == .immich && !hasLoadedImmichOnce {
                 hasLoadedImmichOnce = true
+                await refreshClassifyStatus(autoReloadOnRemoteChange: false)
                 await loadRandom()
+            } else {
+                await refreshClassifyStatus(autoReloadOnRemoteChange: false)
             }
             await refreshTrashCount()
         }
@@ -188,7 +199,10 @@ struct ContentView: View {
                     async let r2: Void = NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
                     _ = await (r1, r2)
                     if appSpace == .immich && randomAssets.isEmpty {
+                        await refreshClassifyStatus(autoReloadOnRemoteChange: false)
                         await loadRandom()
+                    } else if appSpace == .immich {
+                        await refreshClassifyStatus(autoReloadOnRemoteChange: true)
                     }
                     await refreshTrashCount()
                 }
@@ -216,6 +230,13 @@ struct ContentView: View {
                     replaceAssetId(oldId: oldId, newId: newId)
                 }
             )
+            .environmentObject(settings)
+        }
+        .sheet(isPresented: $showClassifySheet) {
+            ClassifyManageSheet(statusResp: $classifyResp) { updatedFilter, _ in
+                lastFilterUpdatedAt = updatedFilter.updated_at
+                Task { await loadRandom() }
+            }
             .environmentObject(settings)
         }
         .sheet(isPresented: $showSettings) {
@@ -409,6 +430,150 @@ struct ContentView: View {
         .buttonStyle(LiquidPressButtonStyle(scale: 0.95))
     }
 
+    // MARK: - Synced Horizontal Category Filter Bar (Desktop <-> iPhone)
+    private var categoryFilterBar: some View {
+        let filter = classifyResp?.filter ?? .empty
+        let incSet = Set(filter.include)
+        let excSet = Set(filter.exclude)
+        let visibleCats = (classifyResp?.categories ?? []).filter {
+            $0.enabled && ($0.count > 0 || incSet.contains($0.id) || excSet.contains($0.id))
+        }
+        let isRunning = classifyResp?.status.running ?? false
+        let totalCount = classifyResp?.status.total_assets ?? 0
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button {
+                    Haptics.light()
+                    showClassifySheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isRunning ? "sparkles" : "tag.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(isRunning ? "识别中" : "分类")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .liquidGlassCapsule(tint: isRunning ? .blue.opacity(0.45) : nil)
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
+
+                // "全部" Pill
+                Button {
+                    Haptics.light()
+                    applySyncedCategoryFilter(include: [], exclude: [])
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("全部")
+                            .font(.system(size: 12, weight: .semibold))
+                        if totalCount > 0 {
+                            Text("\(totalCount)")
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .opacity(0.75)
+                        }
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 30)
+                    .liquidGlassCapsule(tint: !filter.isActive ? Color.blue.opacity(0.55) : nil)
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
+
+                // Active categories sorted by image count DESC from server!
+                ForEach(visibleCats) { cat in
+                    let isInc = incSet.contains(cat.id)
+                    let isExc = excSet.contains(cat.id)
+                    let tint: Color? = isInc
+                        ? Color.blue.opacity(0.60)
+                        : (isExc ? Color.red.opacity(0.50) : (cat.id == "rating:nsfw" ? Color.red.opacity(0.18) : nil))
+
+                    HStack(spacing: 4) {
+                        if isExc {
+                            Image(systemName: "minus.circle.fill")
+                                .font(.system(size: 10.5))
+                        }
+                        Text(cat.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .strikethrough(isExc)
+                        Text("\(cat.count)")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .opacity(0.78)
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 30)
+                    .liquidGlassCapsule(tint: tint)
+                    .contentShape(Capsule())
+                    .onTapGesture {
+                        Haptics.selection()
+                        toggleCategory(cat.id, exclude: false)
+                    }
+                    .onLongPressGesture(minimumDuration: 0.4) {
+                        Haptics.medium()
+                        toggleCategory(cat.id, exclude: true)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private func toggleCategory(_ catId: String, exclude: Bool) {
+        let cur = classifyResp?.filter ?? .empty
+        var inc = Set(cur.include)
+        var exc = Set(cur.exclude)
+        if exclude {
+            inc.remove(catId)
+            if exc.contains(catId) { exc.remove(catId) } else { exc.insert(catId) }
+        } else {
+            exc.remove(catId)
+            if inc.contains(catId) { inc.remove(catId) } else { inc.insert(catId) }
+        }
+        applySyncedCategoryFilter(include: Array(inc), exclude: Array(exc))
+    }
+
+    private func applySyncedCategoryFilter(include: [String], exclude: [String]) {
+        let mode = classifyResp?.filter.match_mode ?? "smart"
+        Task {
+            do {
+                let res = try await HubAPI.shared.updateClassifyFilter(
+                    settings: settings,
+                    include: include,
+                    exclude: exclude,
+                    matchMode: mode
+                )
+                await MainActor.run {
+                    if var resp = classifyResp {
+                        resp.filter = res.filter
+                        resp.match_count = res.match_count
+                        classifyResp = resp
+                    }
+                    lastFilterUpdatedAt = res.filter.updated_at
+                }
+                await loadRandom()
+            } catch {
+                await MainActor.run {
+                    showToast("切换分类失败: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func refreshClassifyStatus(autoReloadOnRemoteChange: Bool) async {
+        guard settings.mode == .hubServer else { return }
+        guard let fresh = try? await HubAPI.shared.fetchClassifyStatus(settings: settings) else { return }
+        let remoteChanged = autoReloadOnRemoteChange && lastFilterUpdatedAt > 0 && fresh.filter.updated_at > lastFilterUpdatedAt
+        await MainActor.run {
+            classifyResp = fresh
+            lastFilterUpdatedAt = fresh.filter.updated_at
+        }
+        if remoteChanged {
+            await loadRandom()
+        }
+    }
+
     // MARK: - Overlap-Free Uniform Squircle Photo Grid (Random)
     private var randomGridView: some View {
         ScrollView {
@@ -459,11 +624,12 @@ struct ContentView: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.top, 60)
+                .padding(.top, settings.mode == .hubServer ? 102 : 60)
                 .padding(.bottom, 36)
             }
         }
         .refreshable {
+            await refreshClassifyStatus(autoReloadOnRemoteChange: false)
             await loadRandom()
         }
     }

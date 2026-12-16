@@ -49,6 +49,9 @@ struct PhotoViewerView: View {
     @State private var mattingSession: ImmichMattingSession?
     @State private var pendingActionTask: Task<Void, Never>?
     @State private var showPermDeleteAlert = false
+    @State private var assetCats: AssetClassifyInfo?
+    @State private var allClassifyCats: [ClassifyCategoryItem] = []
+    @State private var showAssetCatEditor = false
 
     private var currentAsset: AssetItem? {
         guard currentIndex >= 0 && currentIndex < items.count else { return nil }
@@ -171,6 +174,12 @@ struct PhotoViewerView: View {
                 }
 
                 if showHUD {
+                    if settings.mode == .hubServer, let a = currentAsset {
+                        viewerCategoryBar(assetId: a.id)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 8)
+                            .transition(.opacity)
+                    }
                     bottomDock
                         .padding(.horizontal, 14)
                         .padding(.bottom, 10)
@@ -182,7 +191,17 @@ struct PhotoViewerView: View {
             recognizedText = ""
             highlightLiveText = false
             loadFailed = false
+            assetCats = nil
             await loadCurrentImage()
+            if settings.mode == .hubServer, let aid = currentAsset?.id {
+                if let info = try? await HubAPI.shared.fetchAssetCategories(settings: settings, assetId: aid) {
+                    await MainActor.run {
+                        if currentAsset?.id == aid {
+                            assetCats = info
+                        }
+                    }
+                }
+            }
         }
         .onChange(of: currentAsset?.id) { _ in
             cancelPendingAction()
@@ -195,6 +214,19 @@ struct PhotoViewerView: View {
         }
         .sheet(isPresented: $showOCRTextSheet) {
             OCRTextSheet(text: recognizedText)
+        }
+        .sheet(isPresented: $showAssetCatEditor) {
+            if let a = currentAsset {
+                AssetCategoryEditorSheet(
+                    assetId: a.id,
+                    allCategories: allClassifyCats,
+                    initialSelected: (assetCats?.categories ?? []).map { $0.id }
+                ) { updated in
+                    assetCats = updated
+                    showToast("已修正分类并锁定")
+                }
+                .environmentObject(settings)
+            }
         }
         .fullScreenCover(item: $editorSession) { session in
             PhotoEditorSheet(sourceImage: session.image, assetName: session.asset.displayName) { editedData, saveAsNew, isPNG in
@@ -235,6 +267,67 @@ struct PhotoViewerView: View {
             }
         } message: {
             Text("删除后将无法恢复。")
+        }
+    }
+
+    // MARK: - Viewer Floating Category Strip & Quick Edit
+    private func viewerCategoryBar(assetId: String) -> some View {
+        let cats = assetCats?.categories ?? []
+        return HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    if cats.isEmpty {
+                        Text("未分类")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.white.opacity(0.6))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .liquidGlassCapsule()
+                    } else {
+                        ForEach(cats) { c in
+                            let tint: Color? = (c.id == "rating:nsfw" || c.group == "nsfw")
+                                ? Color.red.opacity(0.42)
+                                : (c.id == "rating:suggestive" ? Color.orange.opacity(0.38) : nil)
+                            Text(c.displayName)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .liquidGlassCapsule(tint: tint)
+                        }
+                        if assetCats?.manual_lock == true {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 10))
+                                .foregroundColor(.cyan)
+                                .padding(.leading, 2)
+                        }
+                    }
+                }
+            }
+
+            Button {
+                Haptics.light()
+                Task {
+                    if let resp = try? await HubAPI.shared.fetchClassifyStatus(settings: settings) {
+                        await MainActor.run {
+                            allClassifyCats = resp.categories
+                            showAssetCatEditor = true
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "tag")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("改分类")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .liquidGlassCapsule()
+            }
+            .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
         }
     }
 
