@@ -946,7 +946,7 @@ struct AssetCategoryEditorSheet: View {
             Text(title)
                 .font(.system(size: 12.5, weight: .bold))
                 .foregroundColor(.white.opacity(0.65))
-            FlowTagLayout(spacing: 7, rowSpacing: 7) {
+            FlowTagLayout(horizontalSpacing: 7, verticalSpacing: 7) {
                 ForEach(items) { cat in
                     editorTagChip(cat)
                 }
