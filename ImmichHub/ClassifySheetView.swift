@@ -865,61 +865,8 @@ struct AssetCategoryEditorSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Quick search bar
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 13))
-                        .foregroundColor(.white.opacity(0.5))
-                    TextField("搜索分类…", text: $searchText)
-                        .font(.system(size: 14))
-                        .foregroundColor(.white)
-                        .autocorrectionDisabled()
-                    if !searchText.isEmpty {
-                        Button { searchText = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 14))
-                                .foregroundColor(.white.opacity(0.45))
-                        }
-                    }
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 8)
-
-                if categories.isEmpty && isLoading {
-                    Spacer()
-                    ProgressView("加载分类…")
-                        .tint(.white)
-                        .foregroundColor(.white.opacity(0.75))
-                    Spacer()
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            let list = filteredCategories
-                            ForEach(editorGroups, id: \.0) { grp, title in
-                                let items = list.filter { $0.group == grp }
-                                if !items.isEmpty {
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        Text(title)
-                                            .font(.system(size: 12.5, weight: .bold))
-                                            .foregroundColor(.white.opacity(0.65))
-                                        FlowTagLayout(spacing: 7, rowSpacing: 7) {
-                                            ForEach(items) { cat in
-                                                editorTagChip(cat)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                        .padding(.bottom, 20)
-                    }
-                }
+                editorSearchBar
+                editorContentArea
             }
             .background(Color(white: 0.08).ignoresSafeArea())
             .navigationTitle("修正图片分类 (\(selected.count))")
@@ -937,33 +884,101 @@ struct AssetCategoryEditorSheet: View {
                 }
             }
             .task {
-                isLoading = categories.isEmpty
-                let needCats = categories.isEmpty
-                let currentSettings = settings
-                let targetAssetId = assetId
-
-                let statusTask = Task<ClassifyStatusResponse?, Never> {
-                    guard needCats else { return nil }
-                    return try? await HubAPI.shared.fetchClassifyStatus(settings: currentSettings)
-                }
-                let assetTask = Task<AssetClassifyInfo?, Never> {
-                    return try? await HubAPI.shared.fetchAssetCategories(settings: currentSettings, assetId: targetAssetId)
-                }
-
-                let stResp = await statusTask.value
-                let assetInfo = await assetTask.value
-                await MainActor.run {
-                    isLoading = false
-                    if let cats = stResp?.categories, !cats.isEmpty {
-                        categories = cats
-                    }
-                    if let info = assetInfo, !hasUserEdited {
-                        selected = Set(info.categories.map { $0.id })
-                    }
-                }
+                await refreshEditorData()
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var editorSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13))
+                .foregroundColor(.white.opacity(0.5))
+            TextField("搜索分类…", text: $searchText)
+                .font(.system(size: 14))
+                .foregroundColor(.white)
+                .autocorrectionDisabled()
+            if !searchText.isEmpty {
+                Button { searchText = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundColor(.white.opacity(0.45))
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+        .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+    }
+
+    @ViewBuilder
+    private var editorContentArea: some View {
+        if categories.isEmpty && isLoading {
+            Spacer()
+            ProgressView("加载分类…")
+                .tint(.white)
+                .foregroundColor(.white.opacity(0.75))
+            Spacer()
+        } else {
+            let list = filteredCategories
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(editorGroups, id: \.0) { grp, title in
+                        let items = list.filter { $0.group == grp }
+                        if !items.isEmpty {
+                            editorGroupSection(title: title, items: items)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 20)
+            }
+        }
+    }
+
+    private func editorGroupSection(title: String, items: [ClassifyCategoryItem]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(.white.opacity(0.65))
+            FlowTagLayout(spacing: 7, rowSpacing: 7) {
+                ForEach(items) { cat in
+                    editorTagChip(cat)
+                }
+            }
+        }
+    }
+
+    private func refreshEditorData() async {
+        isLoading = categories.isEmpty
+        let needCats = categories.isEmpty
+        let currentSettings = settings
+        let targetAssetId = assetId
+
+        let statusTask = Task<ClassifyStatusResponse?, Never> {
+            guard needCats else { return nil }
+            return try? await HubAPI.shared.fetchClassifyStatus(settings: currentSettings)
+        }
+        let assetTask = Task<AssetClassifyInfo?, Never> {
+            return try? await HubAPI.shared.fetchAssetCategories(settings: currentSettings, assetId: targetAssetId)
+        }
+
+        let stResp = await statusTask.value
+        let assetInfo = await assetTask.value
+        await MainActor.run {
+            isLoading = false
+            if let cats = stResp?.categories, !cats.isEmpty {
+                categories = cats
+            }
+            if let info = assetInfo, !hasUserEdited {
+                selected = Set(info.categories.map { $0.id })
+            }
+        }
     }
 
     private func editorTagChip(_ cat: ClassifyCategoryItem) -> some View {
