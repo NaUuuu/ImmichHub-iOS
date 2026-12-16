@@ -938,12 +938,20 @@ struct AssetCategoryEditorSheet: View {
             }
             .task {
                 isLoading = categories.isEmpty
-                async let statusTask: ClassifyStatusResponse? = categories.isEmpty
-                    ? (try? await HubAPI.shared.fetchClassifyStatus(settings: settings))
-                    : nil
-                async let assetTask: AssetClassifyInfo? = try? await HubAPI.shared.fetchAssetCategories(settings: settings, assetId: assetId)
+                let needCats = categories.isEmpty
+                let currentSettings = settings
+                let targetAssetId = assetId
 
-                let (stResp, assetInfo) = await (statusTask, assetTask)
+                let statusTask = Task<ClassifyStatusResponse?, Never> {
+                    guard needCats else { return nil }
+                    return try? await HubAPI.shared.fetchClassifyStatus(settings: currentSettings)
+                }
+                let assetTask = Task<AssetClassifyInfo?, Never> {
+                    return try? await HubAPI.shared.fetchAssetCategories(settings: currentSettings, assetId: targetAssetId)
+                }
+
+                let stResp = await statusTask.value
+                let assetInfo = await assetTask.value
                 await MainActor.run {
                     isLoading = false
                     if let cats = stResp?.categories, !cats.isEmpty {

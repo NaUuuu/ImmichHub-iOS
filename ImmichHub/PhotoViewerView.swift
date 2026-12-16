@@ -202,12 +202,15 @@ struct PhotoViewerView: View {
         .task(id: currentAsset?.id ?? "") {
             assetCats = nil
             guard settings.mode == .hubServer, let aid = currentAsset?.id else { return }
+            let currentSettings = settings
             // Fetch asset categories immediately on dedicated apiSession — never blocked by 4K image download!
-            async let assetInfoTask = try? HubAPI.shared.fetchAssetCategories(settings: settings, assetId: aid)
-            if HubAPI.shared.cachedClassifyCategories.isEmpty {
-                _ = try? await HubAPI.shared.fetchClassifyStatus(settings: settings)
+            let assetInfoTask = Task<AssetClassifyInfo?, Never> {
+                try? await HubAPI.shared.fetchAssetCategories(settings: currentSettings, assetId: aid)
             }
-            if let info = await assetInfoTask, !Task.isCancelled {
+            if HubAPI.shared.cachedClassifyCategories.isEmpty {
+                _ = try? await HubAPI.shared.fetchClassifyStatus(settings: currentSettings)
+            }
+            if let info = await assetInfoTask.value, !Task.isCancelled {
                 await MainActor.run {
                     if currentAsset?.id == aid {
                         assetCats = info
