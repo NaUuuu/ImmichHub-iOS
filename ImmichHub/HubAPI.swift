@@ -345,13 +345,14 @@ final class HubAPI: @unchecked Sendable {
         }
     }
 
-    func fetchMoreRandom(settings: HubSettings, count: Int = 30, exclude: [String] = []) async throws -> [AssetItem] {
+    func fetchMoreRandom(settings: HubSettings, count: Int = 12, exclude: [String] = [], maxKeep: Int? = nil) async throws -> [AssetItem] {
         guard settings.mode == .hubServer else { return [] }
+        let keep = max(10, maxKeep ?? settings.randomCount)
         let req = try makeRequest(
             settings: settings,
             path: "/api/random/more",
             method: "POST",
-            jsonBody: ["count": count, "exclude": exclude]
+            jsonBody: ["count": count, "max_keep": keep, "exclude": exclude]
         )
         let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         try validateHTTP(resp, data)

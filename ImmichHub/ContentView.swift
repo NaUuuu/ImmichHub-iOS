@@ -43,6 +43,8 @@ struct ContentView: View {
     @State private var lastFilterUpdatedAt: Int64 = 0
     @State private var immichStreamMode = false
     @State private var isAppendingStream = false
+    @State private var streamRecentIds: [String] = []
+    @State private var lastGridStreamShiftAt: Date = .distantPast
     @State private var showEmptyTrashAlert = false
     @State private var showDeleteSelectedAlert = false
 
@@ -236,7 +238,7 @@ struct ContentView: View {
                     replaceAssetId(oldId: oldId, newId: newId)
                 },
                 onNeedMore: {
-                    Task { await appendMoreImmichRandom() }
+                    Task { await appendMoreImmichRandom(fromViewer: true) }
                 }
             )
             .environmentObject(settings)
@@ -723,8 +725,8 @@ struct ContentView: View {
                     ForEach(Array(randomAssets.enumerated()), id: \.element.id) { idx, item in
                         randomTile(item: item, index: idx)
                             .onAppear {
-                                if immichStreamMode && idx >= max(0, randomAssets.count - 10) {
-                                    Task { await appendMoreImmichRandom() }
+                                if immichStreamMode && idx >= max(0, randomAssets.count - 5) {
+                                    Task { await appendMoreImmichRandom(fromViewer: false) }
                                 }
                             }
                     }
@@ -965,25 +967,43 @@ struct ContentView: View {
         }
     }
 
-    private func appendMoreImmichRandom() async {
+    private func appendMoreImmichRandom(fromViewer: Bool = false) async {
         guard immichStreamMode, settings.mode == .hubServer, !isAppendingStream else { return }
-        await MainActor.run { isAppendingStream = true }
+        if !fromViewer && Date().timeIntervalSince(lastGridStreamShiftAt) < 1.1 { return }
+        await MainActor.run {
+            isAppendingStream = true
+            if !fromViewer { lastGridStreamShiftAt = Date() }
+        }
         defer { Task { @MainActor in isAppendingStream = false } }
-        let recentIds = Array(randomAssets.suffix(160).map { $0.id })
+
+        let cap = max(10, settings.randomCount)
+        let chunk = min(12, max(5, cap / 4))
+        let recentIds = Array(Set(streamRecentIds.suffix(160) + randomAssets.map { $0.id }))
         do {
-            let more = try await HubAPI.shared.fetchMoreRandom(settings: settings, count: 30, exclude: recentIds)
+            let more = try await HubAPI.shared.fetchMoreRandom(settings: settings, count: chunk, exclude: recentIds, maxKeep: cap)
             if more.isEmpty { return }
             await MainActor.run {
                 let seen = Set(randomAssets.map { $0.id })
                 let toAdd = more.filter { !seen.contains($0.id) }
                 if !toAdd.isEmpty {
                     randomAssets.append(contentsOf: toAdd)
+                    streamRecentIds.append(contentsOf: toAdd.map { $0.id })
+                    if streamRecentIds.count > 200 {
+                        streamRecentIds.removeFirst(streamRecentIds.count - 200)
+                    }
                 }
-                // Sliding-window memory cap in viewer so endless sessions keep RAM flat
-                if viewerOpen && !viewerIsTrash && randomAssets.count > 220 && viewerIndex > 120 {
-                    let dropN = 50
-                    randomAssets.removeFirst(dropN)
-                    viewerIndex = max(0, viewerIndex - dropN)
+                // Strictly keep visible list capped to randomCount (default 50) by sliding the head smoothly!
+                if randomAssets.count > cap {
+                    let excess = randomAssets.count - cap
+                    if viewerOpen && !viewerIsTrash {
+                        let dropN = min(excess, max(0, viewerIndex - 2))
+                        if dropN > 0 {
+                            randomAssets.removeFirst(dropN)
+                            viewerIndex = max(0, viewerIndex - dropN)
+                        }
+                    } else {
+                        randomAssets.removeFirst(excess)
+                    }
                 }
             }
         } catch {
