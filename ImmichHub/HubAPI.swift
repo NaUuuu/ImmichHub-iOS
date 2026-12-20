@@ -399,6 +399,22 @@ final class HubAPI: @unchecked Sendable {
         return try JSONDecoder().decode(Resp.self, from: data).enabled
     }
 
+    func fetchImmichProgress(settings: HubSettings) async throws -> (cursorId: String, streamMode: Bool) {
+        struct Resp: Codable { var cursor_id: String?; var stream_mode: Bool? }
+        guard settings.mode == .hubServer else { return ("", false) }
+        let req = try makeRequest(settings: settings, path: "/api/random/progress")
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
+        try validateHTTP(resp, data)
+        let out = try JSONDecoder().decode(Resp.self, from: data)
+        return (out.cursor_id ?? "", out.stream_mode ?? false)
+    }
+
+    func saveImmichProgress(settings: HubSettings, cursorId: String) async {
+        guard settings.mode == .hubServer else { return }
+        guard let req = try? makeRequest(settings: settings, path: "/api/random/progress", method: "POST", jsonBody: ["cursor_id": cursorId]) else { return }
+        _ = try? await performDataRequest(req, using: apiSession, priority: URLSessionTask.lowPriority)
+    }
+
     func setImmichStreamMode(settings: HubSettings, enabled: Bool) async throws {
         guard settings.mode == .hubServer else { return }
         let req = try makeRequest(

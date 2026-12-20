@@ -38,8 +38,8 @@ final class OpenListAPI: @unchecked Sendable {
     private let diskCacheDir: URL
     private let diskQueue = DispatchQueue(label: "com.immichhub.ol.diskcache", qos: .utility)
     private var diskWriteCounter = 0
-    private let diskCacheMaxBytes: Int64 = 320 * 1024 * 1024
-    private let diskCacheTargetBytes: Int64 = 220 * 1024 * 1024
+    private let diskCacheMaxBytes: Int64 = 420 * 1024 * 1024
+    private let diskCacheTargetBytes: Int64 = 300 * 1024 * 1024
 
     // Persistent sliding-window concurrent prefetchers: keep in-flight upcoming photos alive across swipes/deletes!
     let viewerPrefetchWindow = OpenListPrefetchWindow()
@@ -81,12 +81,12 @@ final class OpenListAPI: @unchecked Sendable {
         apiCfg.waitsForConnectivity = true
         self.apiSession = URLSession(configuration: apiCfg)
 
-        imageCache.countLimit = 300
-        imageCache.totalCostLimit = 72 * 1024 * 1024
-        originalCache.countLimit = 10
-        originalCache.totalCostLimit = 180 * 1024 * 1024
-        rawOrigCache.countLimit = 8
-        rawOrigCache.totalCostLimit = 96 * 1024 * 1024
+        imageCache.countLimit = 360
+        imageCache.totalCostLimit = 88 * 1024 * 1024
+        originalCache.countLimit = 16
+        originalCache.totalCostLimit = 220 * 1024 * 1024
+        rawOrigCache.countLimit = 12
+        rawOrigCache.totalCostLimit = 128 * 1024 * 1024
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -474,7 +474,7 @@ final class OpenListAPI: @unchecked Sendable {
         return false
     }
 
-    func fetchImage(settings: HubSettings, fileId: String, mode: String, highPriority: Bool = false, deferIfMiss: Bool = false) async throws -> UIImage {
+    func fetchImage(settings: HubSettings, fileId: String, mode: String, highPriority: Bool = false, deferIfMiss: Bool = false, prefetch: Bool = false) async throws -> UIImage {
         let buster = cacheBuster(for: fileId)
         if let hit = cachedUIImageMemory(for: fileId, mode: mode, buster: buster) {
             return hit
@@ -492,34 +492,58 @@ final class OpenListAPI: @unchecked Sendable {
         }
 
         let baseKey = buster.isEmpty ? "\(mode)|\(fileId)" : "\(mode)|\(fileId)|\(buster)"
-        // If sliding-window prefetcher already started downloading this exact image, coalesce directly onto it!
-        // Otherwise, if deferIfMiss is requested, use a separate short-lived defer check so we don't poison normal fetches.
-        let useDeferKey: Bool = inFlightLock.withLock {
-            deferIfMiss && inFlight[baseKey] == nil
+        let pfKey = baseKey + "|pf"
+        let deferKey = baseKey + "|defer"
+        let key: String
+        if prefetch {
+            key = pfKey
+        } else if deferIfMiss {
+            key = deferKey
+        } else {
+            key = baseKey
         }
-        let key = useDeferKey ? (baseKey + "|defer") : baseKey
         let priority = highPriority ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
         let sess = session(for: settings, highPriority: highPriority)
 
         let entry: InFlightEntry = inFlightLock.withLock {
-            if let existing = inFlight[baseKey] {
-                existing.waiters += 1
-                return existing
-            }
-            if useDeferKey, let existing = inFlight[key] {
-                existing.waiters += 1
-                return existing
+            if prefetch {
+                if let existing = inFlight[pfKey] {
+                    existing.waiters += 1
+                    return existing
+                }
+            } else if deferIfMiss {
+                // Coalesce onto an already-running fast prefetch (?prefetch=1) so cache hits finish immediately
+                // AND cache misses still return 202 in <2ms! NEVER stall behind a slow non-defer foreground download!
+                if let existing = inFlight[pfKey] {
+                    existing.waiters += 1
+                    return existing
+                }
+                if let existing = inFlight[deferKey] {
+                    existing.waiters += 1
+                    return existing
+                }
+            } else {
+                if let existing = inFlight[baseKey] {
+                    existing.waiters += 1
+                    return existing
+                }
             }
             let t = Task<UIImage, Error> {
                 var path = "/api/openlist/media/\(fileId)?mode=\(mode)"
-                if useDeferKey { path += "&defer_miss=1" }
+                if prefetch {
+                    path += "&prefetch=1"
+                } else if deferIfMiss {
+                    path += "&defer_miss=1"
+                }
                 if !buster.isEmpty { path += "&t=\(buster)" }
                 var lastErr: Error = HubAPIError.invalidImage
+                let maxAttempts = (prefetch || deferIfMiss) ? 1 : 3
                 let backoffsNs: [UInt64] = [900_000_000, 2_200_000_000]
-                for attempt in 0..<3 {
+                for attempt in 0..<maxAttempts {
                     if Task.isCancelled { throw CancellationError() }
                     do {
-                        let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: mode == "original" ? 120 : 65)
+                        let reqTimeout: TimeInterval = (deferIfMiss || prefetch) ? (mode == "original" ? 30 : 20) : (mode == "original" ? 120 : 65)
+                        let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: reqTimeout)
                         let (data, resp) = try await self.performDataRequest(req, using: sess, priority: priority)
                         guard let http = resp as? HTTPURLResponse else {
                             throw HubAPIError.invalidImage
@@ -564,7 +588,7 @@ final class OpenListAPI: @unchecked Sendable {
                         if case HubAPIError.corruptImage = error { throw error }
                         // Never retry 4xx (e.g. 404 ghost file evicted by server, 422 corrupt image) -> zero wasted traffic!
                         if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 { throw error }
-                        if attempt < backoffsNs.count {
+                        if attempt < backoffsNs.count && attempt + 1 < maxAttempts {
                             try? await Task.sleep(nanoseconds: backoffsNs[attempt])
                         }
                     }
@@ -592,11 +616,10 @@ final class OpenListAPI: @unchecked Sendable {
             entry.waiters -= 1
             if entry.waiters <= 0 {
                 entry.task.cancel()
-                if self.inFlight[key] === entry {
-                    self.inFlight.removeValue(forKey: key)
-                }
-                if self.inFlight[baseKey] === entry {
-                    self.inFlight.removeValue(forKey: baseKey)
+                for k in [key, pfKey, deferKey, baseKey] {
+                    if self.inFlight[k] === entry {
+                        self.inFlight.removeValue(forKey: k)
+                    }
                 }
             }
             self.inFlightLock.unlock()
@@ -743,6 +766,29 @@ final class OpenListAPI: @unchecked Sendable {
         req.httpBody = try JSONSerialization.data(withJSONObject: ["count": count, "exclude": exclude, "append": true])
         let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON([OpenListItem].self, data: data, response: resp)
+    }
+
+    func fetchProgress(settings: HubSettings) async -> String {
+        guard let req = try? makeRequest(settings: settings, path: "/api/openlist/progress", method: "GET", timeout: 10),
+              let (data, resp) = try? await performDataRequest(req, using: apiSession, priority: URLSessionTask.defaultPriority) else {
+            return ""
+        }
+        struct ProgResp: Codable { var cursor_id: String? }
+        return (try? decodeJSON(ProgResp.self, data: data, response: resp))?.cursor_id ?? ""
+    }
+
+    func saveProgress(settings: HubSettings, cursorId: String) async {
+        guard var req = try? makeRequest(settings: settings, path: "/api/openlist/progress", method: "POST", timeout: 10) else { return }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["cursor_id": cursorId])
+        _ = try? await performDataRequest(req, using: apiSession, priority: URLSessionTask.lowPriority)
+    }
+
+    func deferItem(settings: HubSettings, id: String) async {
+        guard !id.isEmpty, var req = try? makeRequest(settings: settings, path: "/api/openlist/defer", method: "POST", timeout: 10) else { return }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id])
+        _ = try? await performDataRequest(req, using: apiSession, priority: URLSessionTask.lowPriority)
     }
 
     func softDelete(settings: HubSettings, ids: [String]) async throws -> OpenListDeleteResponse {
@@ -1006,15 +1052,17 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
     private var queue: [Item] = []
     private var desiredKeys: Set<String> = []
     private var maxConcurrent: Int = 2
+    private var activeBaseURL: String = ""
 
     func update(ids: [String], mode: String, settings: HubSettings, maxConcurrent: Int) {
         let cap = max(1, min(4, maxConcurrent))
+        let baseURL = settings.olNormalizedBaseURL
         var orderedKeys: [String] = []
         var desired = Set<String>()
         var nextQueue: [Item] = []
 
         for fid in ids where !fid.isEmpty {
-            let k = "\(mode)|\(fid)"
+            let k = "\(baseURL)|\(mode)|\(fid)"
             if desired.insert(k).inserted {
                 orderedKeys.append(k)
                 if !OpenListAPI.shared.isCachedLocally(fileId: fid, mode: mode) {
@@ -1025,9 +1073,11 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
 
         var toCancel: [Task<Void, Never>] = []
         lock.lock()
+        let routeChanged = !activeBaseURL.isEmpty && activeBaseURL != baseURL
+        self.activeBaseURL = baseURL
         self.maxConcurrent = cap
         self.desiredKeys = desired
-        for (k, task) in running where !desired.contains(k) {
+        for (k, task) in running where routeChanged || !desired.contains(k) {
             toCancel.append(task)
             running.removeValue(forKey: k)
         }
@@ -1065,7 +1115,8 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
                     fileId: next.fileId,
                     mode: next.mode,
                     highPriority: false,
-                    deferIfMiss: false
+                    deferIfMiss: false,
+                    prefetch: true
                 )
                 self?.onTaskFinished(key: next.key)
             }

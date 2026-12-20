@@ -236,6 +236,9 @@ struct OpenListHealthResponse: Codable {
     var folders: [String]?
     var scan: OpenListScanProgress?
     var matting_available: Bool?
+    var hot_pool: Int? = nil
+    var hot_pool_target: Int? = nil
+    var cursor_id: String? = nil
 }
 
 struct OpenListFavoriteTask: Identifiable, Hashable, Codable {

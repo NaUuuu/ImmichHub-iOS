@@ -41,7 +41,10 @@ struct ContentView: View {
     @State private var showClassifySheet = false
     @State private var classifyResp: ClassifyStatusResponse?
     @State private var lastFilterUpdatedAt: Int64 = 0
-    @State private var immichStreamMode = false
+    @AppStorage("immichStreamMode") private var immichStreamMode = false
+    @AppStorage("immichLastCursorId") private var immichLastCursorId = ""
+    @State private var immichCursorSyncTask: Task<Void, Never>?
+    @State private var pendingScrollTargetId: String?
     @State private var isAppendingStream = false
     @State private var streamRecentIds: [String] = []
     @State private var lastGridStreamShiftAt: Date = .distantPast
@@ -164,10 +167,13 @@ struct ContentView: View {
                 hasMountedOpenList = true
             }
             NetworkRouteManager.shared.startMonitoring(settings: settings) {
-                // Route switch (LAN <-> External) keeps already-loaded photos intact; only auto-load if list is empty!
+                // Route switch (LAN <-> External or PC reconnect after reboot):
+                // Always re-sync stream mode, classification filter & progress, and restore feed if empty!
                 Task {
+                    await refreshClassifyStatus(autoReloadOnRemoteChange: false)
+                    await syncImmichStreamMode()
                     if randomAssets.isEmpty && appSpace == .immich {
-                        await loadRandom()
+                        await loadRandom(forceRefresh: false)
                     }
                     await refreshTrashCount()
                 }
@@ -189,10 +195,14 @@ struct ContentView: View {
         .onChange(of: appSpaceRaw) { _ in
             if appSpace == .openlist {
                 hasMountedOpenList = true
-            } else if appSpace == .immich && randomAssets.isEmpty && !hasLoadedImmichOnce {
-                hasLoadedImmichOnce = true
+            } else if appSpace == .immich {
                 Task {
-                    await loadRandom()
+                    await refreshClassifyStatus(autoReloadOnRemoteChange: false)
+                    await syncImmichStreamMode()
+                    if randomAssets.isEmpty {
+                        hasLoadedImmichOnce = true
+                        await loadRandom(forceRefresh: false)
+                    }
                     await refreshTrashCount()
                 }
             }
@@ -215,6 +225,10 @@ struct ContentView: View {
                     await refreshTrashCount()
                 }
             }
+        }
+        .onChange(of: viewerIndex) { newIdx in
+            guard viewerOpen, !viewerIsTrash, newIdx >= 0, newIdx < randomAssets.count else { return }
+            recordImmichCursor(randomAssets[newIdx].id)
         }
         .fullScreenCover(isPresented: $viewerOpen) {
             PhotoViewerView(
@@ -679,65 +693,78 @@ struct ContentView: View {
 
     // MARK: - Overlap-Free Uniform Squircle Photo Grid (Random)
     private var randomGridView: some View {
-        ScrollView {
-            if let err = errorMessage, randomAssets.isEmpty {
-                VStack(spacing: 16) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.system(size: 40, weight: .light))
-                        .foregroundColor(.orange)
-                    Text(err)
-                        .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.7))
-                        .multilineTextAlignment(.center)
-                    HStack(spacing: 12) {
-                        Button("自动搜索") {
-                            Task {
-                                await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
-                                await loadRandom()
-                                await refreshTrashCount()
+        ScrollViewReader { proxy in
+            ScrollView {
+                if let err = errorMessage, randomAssets.isEmpty {
+                    VStack(spacing: 16) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.system(size: 40, weight: .light))
+                            .foregroundColor(.orange)
+                        Text(err)
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.7))
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 12) {
+                            Button("自动搜索") {
+                                Task {
+                                    await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
+                                    await refreshClassifyStatus(autoReloadOnRemoteChange: false)
+                                    await syncImmichStreamMode()
+                                    await loadRandom(forceRefresh: false)
+                                    await refreshTrashCount()
+                                }
                             }
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .liquidGlassCapsule(tint: .blue.opacity(0.35))
-                        .buttonStyle(LiquidPressButtonStyle())
-
-                        Button("服务器设置") { showSettings = true }
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white)
                             .padding(.horizontal, 18)
                             .padding(.vertical, 10)
-                            .liquidGlassCapsule()
+                            .liquidGlassCapsule(tint: .blue.opacity(0.35))
                             .buttonStyle(LiquidPressButtonStyle())
+
+                            Button("服务器设置") { showSettings = true }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .liquidGlassCapsule()
+                                .buttonStyle(LiquidPressButtonStyle())
+                        }
                     }
-                }
-                .padding(.top, 160)
-                .padding(.horizontal, 28)
-            } else if randomAssets.isEmpty && !isLoadingRandom {
-                Text("暂无图片，点击右上角刷新抽取")
-                    .font(.subheadline)
-                    .foregroundColor(.white.opacity(0.45))
-                    .padding(.top, 170)
-            } else {
-                LazyVGrid(columns: gridColumns, spacing: 8) {
-                    ForEach(Array(randomAssets.enumerated()), id: \.element.id) { idx, item in
-                        randomTile(item: item, index: idx)
-                            .onAppear {
-                                if immichStreamMode && idx >= max(0, randomAssets.count - 5) {
-                                    Task { await appendMoreImmichRandom(fromViewer: false) }
+                    .padding(.top, 160)
+                    .padding(.horizontal, 28)
+                } else if randomAssets.isEmpty && !isLoadingRandom {
+                    Text("暂无图片，点击右上角刷新抽取")
+                        .font(.subheadline)
+                        .foregroundColor(.white.opacity(0.45))
+                        .padding(.top, 170)
+                } else {
+                    LazyVGrid(columns: gridColumns, spacing: 8) {
+                        ForEach(Array(randomAssets.enumerated()), id: \.element.id) { idx, item in
+                            randomTile(item: item, index: idx)
+                                .id(item.id)
+                                .onAppear {
+                                    if immichStreamMode && idx >= max(0, randomAssets.count - 5) {
+                                        Task { await appendMoreImmichRandom(fromViewer: false) }
+                                    }
                                 }
-                            }
+                        }
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.top, settings.mode == .hubServer ? 102 : 60)
+                    .padding(.bottom, 36)
                 }
-                .padding(.horizontal, 8)
-                .padding(.top, settings.mode == .hubServer ? 102 : 60)
-                .padding(.bottom, 36)
+            }
+            .onChange(of: pendingScrollTargetId) { target in
+                guard let id = target, !id.isEmpty else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    proxy.scrollTo(id, anchor: .center)
+                    pendingScrollTargetId = nil
+                }
             }
         }
         .refreshable {
             await refreshClassifyStatus(autoReloadOnRemoteChange: false)
+            await syncImmichStreamMode()
             await loadRandom(forceRefresh: true)
         }
     }
@@ -766,6 +793,7 @@ struct ContentView: View {
                 Haptics.light()
                 viewerIsTrash = false
                 viewerIndex = index
+                recordImmichCursor(item.id)
                 viewerOpen = true
             }
             .overlay(alignment: .topTrailing) {
@@ -944,9 +972,30 @@ struct ContentView: View {
         .liquidGlassCapsule()
     }
 
-    // MARK: - Data Operations (Unified No-Startup-Refresh + Immich Infinite Stream)
+    // MARK: - Data Operations (Unified No-Startup-Refresh + Immich Infinite Stream + Progress Persistence)
+    private func recordImmichCursor(_ assetId: String) {
+        guard !assetId.isEmpty else { return }
+        immichLastCursorId = assetId
+        let s = settings
+        immichCursorSyncTask?.cancel()
+        immichCursorSyncTask = Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if Task.isCancelled { return }
+            await HubAPI.shared.saveImmichProgress(settings: s, cursorId: assetId)
+        }
+    }
+
     private func syncImmichStreamMode() async {
         guard settings.mode == .hubServer else { return }
+        if let prog = try? await HubAPI.shared.fetchImmichProgress(settings: settings) {
+            await MainActor.run {
+                immichStreamMode = prog.streamMode
+                if !prog.cursorId.isEmpty {
+                    immichLastCursorId = prog.cursorId
+                }
+            }
+            return
+        }
         if let enabled = try? await HubAPI.shared.fetchImmichStreamMode(settings: settings) {
             await MainActor.run {
                 immichStreamMode = enabled
@@ -1018,7 +1067,20 @@ struct ContentView: View {
             let list = try await HubAPI.shared.fetchRandom(settings: settings, forceRefresh: forceRefresh)
             await MainActor.run {
                 randomAssets = list
-                if viewerOpen && !viewerIsTrash {
+                if forceRefresh {
+                    if let first = list.first {
+                        recordImmichCursor(first.id)
+                    }
+                    if viewerOpen && !viewerIsTrash {
+                        viewerIndex = 0
+                        if list.isEmpty { viewerOpen = false }
+                    }
+                } else if !immichLastCursorId.isEmpty, let matchIdx = list.firstIndex(where: { $0.id == immichLastCursorId }) {
+                    viewerIndex = matchIdx
+                    if !viewerOpen {
+                        pendingScrollTargetId = immichLastCursorId
+                    }
+                } else if viewerOpen && !viewerIsTrash {
                     viewerIndex = 0
                     if list.isEmpty { viewerOpen = false }
                 }

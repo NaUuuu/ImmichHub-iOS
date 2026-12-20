@@ -108,6 +108,18 @@ enum OpenListSubTab: String {
     case trash
 }
 
+private struct OpenListRouteState {
+    var items: [OpenListItem] = []
+    var trashItems: [OpenListTrashItem] = []
+    var trashTotal: Int = 0
+    var pendingFavs: Int = 0
+    var indexedCount: Int = 0
+    var folders: [String] = []
+    var cursorId: String = ""
+    var viewerIndex: Int = 0
+    var hasLoaded: Bool = false
+}
+
 struct OpenListSpaceView: View {
     @EnvironmentObject var settings: HubSettings
     let onOpenSettings: () -> Void
@@ -126,6 +138,15 @@ struct OpenListSpaceView: View {
     @State private var scanPollTask: Task<Void, Never>?
     @State private var refillTask: Task<Void, Never>?
     @State private var isRefilling = false
+
+    // Strictly isolated per-route (LAN vs VPS) browsing memory & progress so switching routes is 0ms instant
+    // and NEVER overwrites or mixes LAN's feed with VPS's feed!
+    @State private var routeStates: [String: OpenListRouteState] = [:]
+    @State private var activeBucketKey: String = ""
+    @AppStorage("olLastCursor_lan") private var savedCursorLAN: String = ""
+    @AppStorage("olLastCursor_vps") private var savedCursorVPS: String = ""
+    @State private var cursorSyncTask: Task<Void, Never>?
+    @State private var pendingScrollTargetId: String?
 
     @State private var refreshToken = 0
     @State private var hasInitialized = false
@@ -217,23 +238,27 @@ struct OpenListSpaceView: View {
             guard !hasInitialized else { return }
             hasInitialized = true
             NetworkRouteManager.shared.setOLRouteChangedCallback {
-                // Route switch (LAN <-> VPS) keeps already-loaded photos intact; only auto-load if list is empty!
+                // Auto LAN <-> VPS switch: snapshot outgoing mode's progress & instantly restore incoming mode's own feed!
                 Task {
-                    await refreshHealth()
-                    if randomItems.isEmpty {
-                        await loadRandom()
-                    }
-                    startScanPollerIfNeeded()
+                    await switchToActiveRouteBucket()
                 }
             }
             await NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
-            await refreshHealth()
-            if randomItems.isEmpty {
-                await loadRandom()
+            await switchToActiveRouteBucket()
+        }
+        .onChange(of: settings.olActiveRoute) { newRoute in
+            guard hasInitialized, (newRoute == .lan || newRoute == .vps) else { return }
+            let newKey = (newRoute == .vps) ? "vps" : "lan"
+            if newKey != activeBucketKey {
+                Task { await switchToActiveRouteBucket() }
             }
-            startScanPollerIfNeeded()
+        }
+        .onChange(of: viewerIndex) { newIdx in
+            guard viewerOpen, !viewerIsTrash, newIdx >= 0, newIdx < randomItems.count else { return }
+            recordOpenListCursor(randomItems[newIdx].id)
         }
         .onDisappear {
+            saveCurrentBucketState()
             scanPollTask?.cancel()
             refillTask?.cancel()
         }
@@ -354,10 +379,7 @@ struct OpenListSpaceView: View {
                         settings.olRoutePreference = pref
                         Task {
                             await NetworkRouteManager.shared.resolveOpenListRoute(settings: settings, force: true)
-                            await refreshHealth()
-                            if randomItems.isEmpty {
-                                await loadRandom()
-                            }
+                            await switchToActiveRouteBucket()
                         }
                     } label: {
                         HStack {
@@ -639,35 +661,46 @@ struct OpenListSpaceView: View {
                 .padding(.top, 140)
                 .padding(.horizontal, 30)
             } else {
-                LazyVGrid(columns: gridColumns, spacing: 8) {
-                    ForEach(Array(randomItems.enumerated()), id: \.element.id) { idx, item in
-                        Color.clear
-                            .aspectRatio(1, contentMode: .fit)
-                            .overlay(
-                                OpenListAsyncImage(fileId: item.id, mode: "thumb", reloadToken: refreshToken, contentMode: .fill) { missingId in
-                                    // Ghost file already deleted on the peer node & evicted by server -> cleanly drop & refill!
-                                    randomItems.removeAll { $0.id == missingId }
-                                    scheduleRollingRefill()
+                ScrollViewReader { proxy in
+                    LazyVGrid(columns: gridColumns, spacing: 8) {
+                        ForEach(Array(randomItems.enumerated()), id: \.element.id) { idx, item in
+                            Color.clear
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay(
+                                    OpenListAsyncImage(fileId: item.id, mode: "thumb", reloadToken: refreshToken, contentMode: .fill) { missingId in
+                                        // Ghost file already deleted on the peer node & evicted by server -> cleanly drop & refill!
+                                        randomItems.removeAll { $0.id == missingId }
+                                        scheduleRollingRefill()
+                                    }
+                                    .allowsHitTesting(false)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(.white.opacity(0.08), lineWidth: 0.7)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .id(item.id)
+                                .onTapGesture {
+                                    Haptics.light()
+                                    viewerIsTrash = false
+                                    viewerIndex = idx
+                                    recordOpenListCursor(item.id)
+                                    viewerOpen = true
                                 }
-                                .allowsHitTesting(false)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(.white.opacity(0.08), lineWidth: 0.7)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .onTapGesture {
-                                Haptics.light()
-                                viewerIsTrash = false
-                                viewerIndex = idx
-                                viewerOpen = true
-                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.top, 64)
+                    .padding(.bottom, 96)
+                    .onChange(of: pendingScrollTargetId) { target in
+                        guard let id = target, !id.isEmpty else { return }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            proxy.scrollTo(id, anchor: .center)
+                            pendingScrollTargetId = nil
+                        }
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.top, 64)
-                .padding(.bottom, 96)
             }
         }
         .refreshable {
@@ -811,6 +844,121 @@ struct OpenListSpaceView: View {
         .liquidGlassCapsule()
     }
 
+    // MARK: - Per-Route Independent State Vault (LAN vs VPS) & Progress Sync
+
+    private func currentRouteBucketKey() -> String {
+        if settings.olActiveRoute == .vps || settings.isOpenListVPS { return "vps" }
+        if settings.olActiveRoute == .lan || settings.isOpenListLAN { return "lan" }
+        return ""
+    }
+
+    private func localCursor(for key: String) -> String {
+        key == "vps" ? savedCursorVPS : savedCursorLAN
+    }
+
+    private func setLocalCursor(_ id: String, for key: String) {
+        if key == "vps" {
+            savedCursorVPS = id
+        } else if key == "lan" {
+            savedCursorLAN = id
+        }
+    }
+
+    private func saveCurrentBucketState() {
+        guard !activeBucketKey.isEmpty else { return }
+        let curId: String
+        if viewerIndex >= 0 && viewerIndex < randomItems.count {
+            curId = randomItems[viewerIndex].id
+        } else {
+            curId = localCursor(for: activeBucketKey)
+        }
+        routeStates[activeBucketKey] = OpenListRouteState(
+            items: randomItems,
+            trashItems: trashItems,
+            trashTotal: trashTotal,
+            pendingFavs: pendingFavs,
+            indexedCount: indexedCount,
+            folders: folders,
+            cursorId: curId,
+            viewerIndex: viewerIndex,
+            hasLoaded: !randomItems.isEmpty || (routeStates[activeBucketKey]?.hasLoaded ?? false)
+        )
+    }
+
+    private func recordOpenListCursor(_ fileId: String) {
+        guard !fileId.isEmpty else { return }
+        let key = activeBucketKey.isEmpty ? currentRouteBucketKey() : activeBucketKey
+        guard !key.isEmpty else { return }
+        setLocalCursor(fileId, for: key)
+        if var st = routeStates[key] {
+            st.cursorId = fileId
+            routeStates[key] = st
+        }
+        let s = settings
+        cursorSyncTask?.cancel()
+        cursorSyncTask = Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if Task.isCancelled { return }
+            await OpenListAPI.shared.saveProgress(settings: s, cursorId: fileId)
+        }
+    }
+
+    @MainActor
+    private func switchToActiveRouteBucket() async {
+        let newKey = currentRouteBucketKey()
+        guard !newKey.isEmpty else {
+            await refreshHealth()
+            return
+        }
+
+        let switched = (newKey != activeBucketKey)
+        if switched {
+            // Cancel in-flight prefetches/refills targeting the outgoing server BEFORE swapping!
+            OpenListAPI.shared.gridPrefetchWindow.cancelAll()
+            OpenListAPI.shared.viewerPrefetchWindow.cancelAll()
+            refillTask?.cancel()
+            scanPollTask?.cancel()
+            saveCurrentBucketState()
+            activeBucketKey = newKey
+
+            if let saved = routeStates[newKey], saved.hasLoaded, !saved.items.isEmpty {
+                // 0ms INSTANT restore of incoming route's remembered list & browsing position!
+                randomItems = saved.items
+                trashItems = saved.trashItems
+                trashTotal = saved.trashTotal
+                pendingFavs = saved.pendingFavs
+                indexedCount = saved.indexedCount
+                folders = saved.folders
+                errorMessage = nil
+                let targetCursor = !saved.cursorId.isEmpty ? saved.cursorId : localCursor(for: newKey)
+                if !targetCursor.isEmpty, let idx = saved.items.firstIndex(where: { $0.id == targetCursor }) {
+                    viewerIndex = idx
+                    if !viewerOpen { pendingScrollTargetId = targetCursor }
+                } else {
+                    viewerIndex = min(saved.viewerIndex, max(0, saved.items.count - 1))
+                }
+                refreshToken += 1
+                preloadOpenListItems(saved.items, limit: 8)
+                await refreshHealth()
+                startScanPollerIfNeeded()
+                return
+            }
+
+            // First time entering this route in this app session -> clear outgoing list so we NEVER request old-route IDs on new server!
+            randomItems = []
+            trashItems = []
+            viewerIndex = 0
+            errorMessage = nil
+            refreshToken += 1
+        }
+
+        await refreshHealth()
+        if randomItems.isEmpty {
+            await loadRandom(forceRefresh: false)
+        }
+        startScanPollerIfNeeded()
+    }
+
     // MARK: - Actions
 
     private func refreshAll() async {
@@ -830,19 +978,25 @@ struct OpenListSpaceView: View {
             }
             return
         }
+        let expectedKey = currentRouteBucketKey()
         do {
             let h = try await OpenListAPI.shared.health(settings: settings)
             await MainActor.run {
+                guard activeBucketKey.isEmpty || expectedKey == activeBucketKey else { return }
                 trashTotal = h.trash_count ?? 0
                 pendingFavs = h.pending_favorites ?? 0
                 indexedCount = h.indexed_count ?? 0
                 folders = h.folders ?? []
                 scanProgress = h.scan
+                if let srvCursor = h.cursor_id, !srvCursor.isEmpty, !expectedKey.isEmpty {
+                    setLocalCursor(srvCursor, for: expectedKey)
+                }
                 if let ttl = h.trash_ttl_minutes, ttl >= 1 {
                     settings.olTrashTTLMinutes = ttl
                 }
                 settings.olMattingAvailable = settings.isOpenListLAN && (h.matting_available ?? true)
                 errorMessage = nil
+                saveCurrentBucketState()
             }
         } catch {
             await MainActor.run {
@@ -868,13 +1022,13 @@ struct OpenListSpaceView: View {
         }
     }
 
-    private func preloadOpenListItems(_ items: [OpenListItem], limit: Int = 6) {
+    private func preloadOpenListItems(_ items: [OpenListItem], limit: Int = 8) {
         guard !items.isEmpty else { return }
         let s = settings
         // Preload the EXACT variant the Viewer will display (VPS -> preview, LAN -> original) concurrently!
         let mode = s.isOpenListVPS ? "preview" : "original"
-        let cap = s.isOpenListVPS ? min(limit, 6) : min(limit, 5)
-        let conc = s.isOpenListVPS ? 3 : 2
+        let cap = min(limit, 8)
+        let conc = 3
         let targetIds = Array(items.prefix(cap)).map { $0.id }
         OpenListAPI.shared.gridPrefetchWindow.update(ids: targetIds, mode: mode, settings: s, maxConcurrent: conc)
     }
@@ -884,15 +1038,41 @@ struct OpenListSpaceView: View {
             await MainActor.run { errorMessage = "请先在设置中配置 VPS 网盘地址或连接家庭局域网" }
             return
         }
+        let targetKey = currentRouteBucketKey()
         await MainActor.run { isLoadingRandom = true; errorMessage = nil }
         do {
             let list = try await OpenListAPI.shared.fetchRandom(settings: settings, count: settings.randomCount, forceRefresh: forceRefresh)
             await MainActor.run {
+                // Guard against stale response if user switched LAN <-> VPS mid-request!
+                guard targetKey.isEmpty || activeBucketKey.isEmpty || targetKey == activeBucketKey else {
+                    isLoadingRandom = false
+                    return
+                }
+                if activeBucketKey.isEmpty && !targetKey.isEmpty {
+                    activeBucketKey = targetKey
+                }
                 randomItems = list
                 isLoadingRandom = false
                 refreshToken += 1
+                if forceRefresh {
+                    viewerIndex = 0
+                    if let first = list.first {
+                        recordOpenListCursor(first.id)
+                    }
+                } else {
+                    let savedCur = localCursor(for: activeBucketKey)
+                    if !savedCur.isEmpty, let matchIdx = list.firstIndex(where: { $0.id == savedCur }) {
+                        viewerIndex = matchIdx
+                        if !viewerOpen { pendingScrollTargetId = savedCur }
+                    } else if viewerIndex >= list.count {
+                        viewerIndex = 0
+                    }
+                }
+                saveCurrentBucketState()
             }
-            preloadOpenListItems(list, limit: 8)
+            let startIdx = await MainActor.run { viewerIndex }
+            let slice = startIdx > 0 && startIdx < list.count ? Array(list[startIdx...]) : list
+            preloadOpenListItems(slice, limit: 8)
         } catch {
             await MainActor.run {
                 isLoadingRandom = false
@@ -993,6 +1173,7 @@ struct OpenListSpaceView: View {
 
     private func performRollingRefill() async {
         guard settings.olRollingRefill, !isRefilling else { return }
+        let targetKey = currentRouteBucketKey()
         let target = max(10, settings.randomCount)
         let needed = target - randomItems.count
         guard needed > 0 else { return }
@@ -1003,11 +1184,13 @@ struct OpenListSpaceView: View {
             let fresh = try await OpenListAPI.shared.fetchRandom(settings: settings, count: needed, exclude: existingIds)
             if Task.isCancelled || fresh.isEmpty { return }
             await MainActor.run {
+                guard targetKey.isEmpty || activeBucketKey.isEmpty || targetKey == activeBucketKey else { return }
                 let seen = Set(randomItems.map { $0.id })
                 let toAppend = fresh.filter { !seen.contains($0.id) }
                 if !toAppend.isEmpty {
                     randomItems.append(contentsOf: toAppend)
-                    preloadOpenListItems(toAppend, limit: 6)
+                    saveCurrentBucketState()
+                    preloadOpenListItems(toAppend, limit: 8)
                 }
             }
         } catch {
@@ -1701,9 +1884,9 @@ struct OpenListViewerView: View {
 
     private func updateSlidingPrefetchWindow() {
         guard !items.isEmpty else { return }
-        let aheadCount = settings.isOpenListVPS ? 6 : 5
+        let aheadCount = settings.isOpenListLAN ? 10 : 8
         let nextMode = settings.isOpenListLAN ? "original" : "preview"
-        let conc = settings.isOpenListVPS ? 3 : 2
+        let conc = 3
         let upcomingIds: [String] = (1...aheadCount).compactMap { offset in
             let idx = currentIndex + offset
             return idx < items.count ? items[idx].id : nil
@@ -1738,13 +1921,13 @@ struct OpenListViewerView: View {
             highlightLiveText = false
         }
 
-        // Skip-to-back eligibility: if server hasn't cached this photo yet and other photos remain ahead,
-        // skip it to the tail immediately (<2ms HTTP 202) while server warms it in the background!
+        // Skip-to-back eligibility: if server hasn't cached this photo yet (or transient load error) and other photos remain ahead,
+        // skip it to the tail immediately (<2ms HTTP 202) while server warms/retries it in the background!
         let canDefer = !isTrashMode
             && items.count > 1
             && currentIndex < items.count - 1
             && !deferredOnceIds.contains(fileId)
-            && consecutiveAutoSkips < 6
+            && consecutiveAutoSkips < 12
 
         if settings.isOpenListLAN {
             // LAN mode: fetch crisp original DIRECTLY (0 thumb->original flash, 0 double layout/OCR!)
@@ -1772,7 +1955,7 @@ struct OpenListViewerView: View {
                 } catch {
                     if Task.isCancelled { return }
                     if case HubAPIError.warmingDeferred = error {
-                        await handleDeferredPhotoInViewer(fileId: fileId)
+                        await handleDeferredPhotoInViewer(fileId: fileId, notifyServer: true)
                         return
                     }
                     if case HubAPIError.corruptImage(let reason) = error {
@@ -1791,7 +1974,11 @@ struct OpenListViewerView: View {
                         await handleMissingPhotoInViewer(fileId: fileId)
                         return
                     }
-                    // Graceful fallback to preview if original failed transiently
+                    if canDefer {
+                        await handleDeferredPhotoInViewer(fileId: fileId, notifyServer: true)
+                        return
+                    }
+                    // Graceful fallback to preview if original failed transiently (when no other photos remain to defer ahead)
                     do {
                         let prev = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true)
                         if !Task.isCancelled {
@@ -1848,7 +2035,7 @@ struct OpenListViewerView: View {
             } catch {
                 if Task.isCancelled { return }
                 if case HubAPIError.warmingDeferred = error {
-                    await handleDeferredPhotoInViewer(fileId: fileId)
+                    await handleDeferredPhotoInViewer(fileId: fileId, notifyServer: true)
                     return
                 }
                 if case HubAPIError.corruptImage(let reason) = error {
@@ -1866,6 +2053,11 @@ struct OpenListViewerView: View {
                     await handleMissingPhotoInViewer(fileId: fileId)
                     return
                 }
+                // Transient VPS/upstream error (500/502/timeout) while ready photos exist ahead -> auto-defer to tail!
+                if canDefer {
+                    await handleDeferredPhotoInViewer(fileId: fileId, notifyServer: true)
+                    return
+                }
                 await MainActor.run {
                     guard currentItem?.id == fileId else { return }
                     if loadedImage == nil { loadFailed = true }
@@ -1874,16 +2066,22 @@ struct OpenListViewerView: View {
         }
     }
 
-    private func handleDeferredPhotoInViewer(fileId: String) async {
+    private func handleDeferredPhotoInViewer(fileId: String, notifyServer: Bool = false) async {
+        if notifyServer {
+            let s = settings
+            Task.detached(priority: .utility) {
+                await OpenListAPI.shared.deferItem(settings: s, id: fileId)
+            }
+        }
         await MainActor.run {
             isLoadingOriginal = false
             deferredOnceIds.insert(fileId)
             consecutiveAutoSkips += 1
             onDeferItemToEnd(fileId)
             let now = Date()
-            if now.timeIntervalSince(lastDeferToastAt) > 6 {
+            if now.timeIntervalSince(lastDeferToastAt) > 20 {
                 lastDeferToastAt = now
-                showToast("未缓存图片已自动排后，优先展示已就绪图片")
+                showToast("未就绪图片已自动排后，优先展示已缓存图片")
             }
         }
     }
