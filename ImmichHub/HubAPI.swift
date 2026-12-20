@@ -6,6 +6,8 @@ enum HubAPIError: LocalizedError {
     case invalidURL
     case httpError(Int, String)
     case invalidImage
+    case corruptImage(String)
+    case warmingDeferred
     case missingAPIKey
 
     var errorDescription: String? {
@@ -13,8 +15,37 @@ enum HubAPIError: LocalizedError {
         case .invalidURL: return "服务器地址无效，请在设置中检查"
         case .httpError(let code, let msg): return "HTTP \(code): \(msg)"
         case .invalidImage: return "无法解析图片数据"
+        case .corruptImage(let reason): return reason.isEmpty ? "非有效图片文件（可能已损坏）" : reason
+        case .warmingDeferred: return "服务端正在缓存此图"
         case .missingAPIKey: return "直连模式需要填写 Immich API Key"
         }
+    }
+
+    static func looksLikeNonImage(_ data: Data, mime: String? = nil) -> String? {
+        if data.count < 16 {
+            return "文件过小或为空（\(data.count) 字节），并非有效图片"
+        }
+        if let m = mime?.lowercased(), (m.contains("application/json") || m.contains("text/html") || m.contains("text/plain") || m.contains("application/xml")) {
+            return "文件内容为文本/网页（\(m)），并非有效图片"
+        }
+        let sample = data.prefix(64)
+        var bytes = [UInt8](sample)
+        // Strip UTF-8 BOM
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            bytes.removeFirst(3)
+        }
+        while let first = bytes.first, first == 0x20 || first == 0x09 || first == 0x0A || first == 0x0D {
+            bytes.removeFirst()
+        }
+        guard !bytes.isEmpty else { return "文件内容为空，并非有效图片" }
+        let prefixStr = String(bytes: bytes.prefix(20), encoding: .utf8)?.lowercased() ?? ""
+        if prefixStr.hasPrefix("{") || prefixStr.hasPrefix("[") {
+            return "文件内容为 JSON 文本，并非有效图片"
+        }
+        if prefixStr.hasPrefix("<!doctype") || prefixStr.hasPrefix("<html") || prefixStr.hasPrefix("<?xml") || prefixStr.hasPrefix("<error") {
+            return "文件内容为 HTML/XML 网页，并非有效图片"
+        }
+        return nil
     }
 }
 
@@ -525,6 +556,9 @@ final class HubAPI: @unchecked Sendable {
                     if Task.isCancelled { throw CancellationError() }
                     let (data, mime) = try await self.fetchImageData(settings: settings, assetId: assetId, kind: kind, priority: reqPriority)
                     if Task.isCancelled { throw CancellationError() }
+                    if let nonImgReason = HubAPIError.looksLikeNonImage(data, mime: mime) {
+                        throw HubAPIError.corruptImage(nonImgReason)
+                    }
                     if let img = await Self.decodeImageOffThread(data: data, maxPixelSize: maxPixelSize) {
                         let cost = Int(img.size.width * img.scale * img.size.height * img.scale * 4)
                         if kind == "original" {
@@ -536,6 +570,10 @@ final class HubAPI: @unchecked Sendable {
                             self.writeDiskCache(data: data, kind: kind, variant: variant, assetId: assetId)
                         }
                         return img
+                    }
+                    // If server returned a small/complete payload that CoreGraphics cannot decode, treat as corrupt!
+                    if data.count < 64 * 1024 {
+                        throw HubAPIError.corruptImage("图片数据损坏，系统无法解析")
                     }
                     lastErr = HubAPIError.invalidImage
                     if attempt == 0 && !Task.isCancelled {
@@ -691,6 +729,9 @@ final class HubAPI: @unchecked Sendable {
                 lastError = error
                 if Task.isCancelled { throw error }
                 if let urlErr = error as? URLError, urlErr.code == .cancelled { throw error }
+                if case HubAPIError.corruptImage = error {
+                    throw error
+                }
                 if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 {
                     throw error
                 }
@@ -993,6 +1034,13 @@ final class HubAPI: @unchecked Sendable {
     // MARK: - Helpers
     private func validateHTTP(_ response: URLResponse, _ data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }
+        if http.statusCode == 422 || http.value(forHTTPHeaderField: "X-Image-Corrupt") == "1" {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let detail = obj["detail"] as? String, !detail.isEmpty {
+                throw HubAPIError.corruptImage(detail)
+            }
+            throw HubAPIError.corruptImage("该文件不是有效图片（可能已损坏或内容为非图片）")
+        }
         if http.statusCode < 200 || http.statusCode >= 300 {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let detail = (obj["detail"] as? String) ?? (obj["error"] as? String),

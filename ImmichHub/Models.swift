@@ -160,6 +160,7 @@ struct OpenListItem: Identifiable, Hashable, Codable {
     var name: String
     var size: Int64?
     var modified: String?
+    var cached: Bool? = nil
 
     var displayName: String {
         name.isEmpty ? id : name

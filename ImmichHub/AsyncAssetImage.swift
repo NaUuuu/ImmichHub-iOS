@@ -9,6 +9,7 @@ struct AsyncAssetImage: View {
     @EnvironmentObject var settings: HubSettings
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var corruptReason: String?
     @State private var retryNonce = 0
     @State private var loadedKey = ""
 
@@ -22,6 +23,21 @@ struct AsyncAssetImage: View {
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
                         .transition(.opacity.animation(.easeOut(duration: 0.18)))
+                } else if corruptReason != nil {
+                    LinearGradient(
+                        colors: [Color.orange.opacity(0.22), Color.red.opacity(0.24)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    VStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.25))
+                            .font(.system(size: 20, weight: .semibold))
+                        Text("坏图")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.45))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if failed {
                     Color(white: 0.11)
                     VStack(spacing: 4) {
@@ -69,7 +85,10 @@ struct AsyncAssetImage: View {
             return
         }
 
-        await MainActor.run { self.failed = false }
+        await MainActor.run {
+            self.failed = false
+            self.corruptReason = nil
+        }
         do {
             let loaded = try await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: kind, highPriority: false)
             if !Task.isCancelled {
@@ -80,16 +99,34 @@ struct AsyncAssetImage: View {
             }
         } catch {
             if Task.isCancelled { return }
-            // On LAN only: if thumb failed, try preview before giving up.
-            // On WAN: never inflate grid traffic by falling back to full preview (server already downscales fallbacks).
-            if kind == "thumb", !settings.isExternalDataSaver,
-               let fallback = try? await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: "preview", highPriority: false),
-               !Task.isCancelled {
+            if case HubAPIError.corruptImage(let reason) = error {
                 await MainActor.run {
-                    self.image = fallback
-                    self.loadedKey = curKey
+                    self.corruptReason = reason
+                    self.failed = false
                 }
                 return
+            }
+            // On LAN only: if thumb failed, try preview before giving up.
+            // On WAN: never inflate grid traffic by falling back to full preview (server already downscales fallbacks).
+            if kind == "thumb", !settings.isExternalDataSaver {
+                do {
+                    let fallback = try await HubAPI.shared.fetchImage(settings: settings, assetId: assetId, kind: "preview", highPriority: false)
+                    if !Task.isCancelled {
+                        await MainActor.run {
+                            self.image = fallback
+                            self.loadedKey = curKey
+                        }
+                    }
+                    return
+                } catch {
+                    if case HubAPIError.corruptImage(let reason) = error {
+                        await MainActor.run {
+                            self.corruptReason = reason
+                            self.failed = false
+                        }
+                        return
+                    }
+                }
             }
             if !Task.isCancelled {
                 await MainActor.run { self.failed = true }

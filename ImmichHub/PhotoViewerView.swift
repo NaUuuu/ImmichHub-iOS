@@ -39,6 +39,7 @@ struct PhotoViewerView: View {
     @State private var loadedImage: UIImage?
     @State private var ambientImage: UIImage?
     @State private var loadFailed = false
+    @State private var corruptReason: String?
     @State private var reloadNonce = 0
     @State private var isLoadingOriginal = false
     @State private var isShowingOriginal = false
@@ -133,7 +134,44 @@ struct PhotoViewerView: View {
                 )
                 .ignoresSafeArea()
 
-                if loadedImage == nil && !loadFailed {
+                if let reason = corruptReason, loadedImage == nil {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 40, weight: .semibold))
+                            .foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.22))
+                        Text("坏图提醒 · 非有效图片文件")
+                            .font(.system(size: 16.5, weight: .bold))
+                            .foregroundColor(.white)
+                        Text(currentAsset?.displayName ?? "")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.white.opacity(0.84))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                        Text(reason)
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.6))
+                            .multilineTextAlignment(.center)
+                        if !isTrashMode, let a = currentAsset {
+                            Button {
+                                Haptics.medium()
+                                onDelete(a)
+                            } label: {
+                                Label("立即删除此坏图", systemImage: "trash.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 10)
+                                    .background(Color(red: 1.0, green: 0.27, blue: 0.23), in: Capsule())
+                            }
+                            .buttonStyle(LiquidPressButtonStyle())
+                            .padding(.top, 4)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 22)
+                    .frame(maxWidth: 320)
+                    .liquidGlassRounded(22, tint: Color.orange.opacity(0.14))
+                } else if loadedImage == nil && !loadFailed {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.25)
@@ -198,6 +236,7 @@ struct PhotoViewerView: View {
             recognizedText = ""
             highlightLiveText = false
             loadFailed = false
+            corruptReason = nil
             await loadCurrentImage()
         }
         .task(id: currentAsset?.id ?? "") {
@@ -749,7 +788,14 @@ struct PhotoViewerView: View {
                 if !Task.isCancelled {
                     await MainActor.run {
                         isLoadingOriginal = false
-                        if loadedImage == nil { loadFailed = true }
+                        if case HubAPIError.corruptImage(let reason) = error {
+                            loadedImage = nil
+                            ambientImage = nil
+                            corruptReason = reason
+                            loadFailed = false
+                        } else if loadedImage == nil {
+                            loadFailed = true
+                        }
                     }
                 }
             }
@@ -763,6 +809,7 @@ struct PhotoViewerView: View {
                 isShowingOriginal = true
                 isLoadingOriginal = false
                 loadFailed = false
+                corruptReason = nil
             }
             prefetchNeighbors()
             return
@@ -775,6 +822,7 @@ struct PhotoViewerView: View {
             isShowingOriginal = false
             isLoadingOriginal = true
             loadFailed = false
+            corruptReason = nil
         }
 
         // Start lightweight 1440p preview in parallel if not yet cached so 20MB+ photos become sharp in ~20ms!
@@ -798,27 +846,48 @@ struct PhotoViewerView: View {
                     isShowingOriginal = true
                     isLoadingOriginal = false
                     loadFailed = false
+                    corruptReason = nil
                 }
                 prefetchNeighbors()
             }
         } catch {
             previewTask?.cancel()
             if Task.isCancelled { return }
-            if let preview = try? await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview", highPriority: true), !Task.isCancelled {
+            if case HubAPIError.corruptImage(let reason) = error {
                 await MainActor.run {
-                    loadedImage = preview
-                    isShowingOriginal = false
                     isLoadingOriginal = false
+                    loadedImage = nil
+                    ambientImage = nil
+                    corruptReason = reason
                     loadFailed = false
                 }
-                prefetchNeighbors()
-            } else if !Task.isCancelled {
-                await MainActor.run {
-                    isLoadingOriginal = false
-                    if loadedImage == nil {
-                        loadFailed = true
-                    } else {
-                        showToast("原图加载超时，已保持当前预览")
+                return
+            }
+            do {
+                let preview = try await HubAPI.shared.fetchImage(settings: settings, assetId: asset.id, kind: "preview", highPriority: true)
+                if !Task.isCancelled {
+                    await MainActor.run {
+                        loadedImage = preview
+                        isShowingOriginal = false
+                        isLoadingOriginal = false
+                        loadFailed = false
+                    }
+                    prefetchNeighbors()
+                }
+            } catch {
+                if !Task.isCancelled {
+                    await MainActor.run {
+                        isLoadingOriginal = false
+                        if case HubAPIError.corruptImage(let reason) = error {
+                            loadedImage = nil
+                            ambientImage = nil
+                            corruptReason = reason
+                            loadFailed = false
+                        } else if loadedImage == nil {
+                            loadFailed = true
+                        } else {
+                            showToast("原图加载超时，已保持当前预览")
+                        }
                     }
                 }
             }

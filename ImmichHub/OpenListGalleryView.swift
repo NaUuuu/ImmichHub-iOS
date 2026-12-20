@@ -13,6 +13,7 @@ struct OpenListAsyncImage: View {
     @EnvironmentObject var settings: HubSettings
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var corruptReason: String?
     @State private var loadedKey = ""
 
     var body: some View {
@@ -22,6 +23,22 @@ struct OpenListAsyncImage: View {
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
                     .transition(.opacity.animation(.easeOut(duration: 0.18)))
+            } else if corruptReason != nil {
+                ZStack {
+                    LinearGradient(
+                        colors: [Color.orange.opacity(0.22), Color.red.opacity(0.24)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    VStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.25))
+                        Text("坏图")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.45))
+                    }
+                }
             } else if failed {
                 ZStack {
                     Color.white.opacity(0.05)
@@ -54,6 +71,7 @@ struct OpenListAsyncImage: View {
             return
         }
         failed = false
+        corruptReason = nil
         do {
             let img = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: mode)
             if Task.isCancelled { return }
@@ -61,9 +79,17 @@ struct OpenListAsyncImage: View {
                 self.image = img
                 self.loadedKey = curKey
                 self.failed = false
+                self.corruptReason = nil
             }
         } catch {
             if Task.isCancelled { return }
+            if case HubAPIError.corruptImage(let reason) = error {
+                await MainActor.run {
+                    self.corruptReason = reason
+                    self.failed = false
+                }
+                return
+            }
             if case HubAPIError.httpError(let code, _) = error, code == 404 {
                 await MainActor.run {
                     self.onMissingFile?(fileId)
@@ -255,6 +281,14 @@ struct OpenListSpaceView: View {
                     randomItems.insert(newItem, at: pos)
                     refreshToken += 1
                     return pos
+                },
+                onDeferItemToEnd: { targetId in
+                    guard let idx = randomItems.firstIndex(where: { $0.id == targetId }), randomItems.count > 1 else { return }
+                    let moved = randomItems.remove(at: idx)
+                    randomItems.append(moved)
+                    if viewerIndex >= randomItems.count {
+                        viewerIndex = max(0, randomItems.count - 1)
+                    }
                 }
             )
             .environmentObject(settings)
@@ -837,14 +871,12 @@ struct OpenListSpaceView: View {
     private func preloadOpenListItems(_ items: [OpenListItem], limit: Int = 6) {
         guard !items.isEmpty else { return }
         let s = settings
-        let mode = s.isOpenListVPS ? "thumb" : "original"
-        let cap = s.isOpenListVPS ? min(limit, 8) : min(limit, 4)
-        let targets = Array(items.prefix(cap))
-        Task.detached(priority: .utility) {
-            for it in targets {
-                _ = try? await OpenListAPI.shared.fetchImage(settings: s, fileId: it.id, mode: mode, highPriority: false)
-            }
-        }
+        // Preload the EXACT variant the Viewer will display (VPS -> preview, LAN -> original) concurrently!
+        let mode = s.isOpenListVPS ? "preview" : "original"
+        let cap = s.isOpenListVPS ? min(limit, 6) : min(limit, 5)
+        let conc = s.isOpenListVPS ? 3 : 2
+        let targetIds = Array(items.prefix(cap)).map { $0.id }
+        OpenListAPI.shared.gridPrefetchWindow.update(ids: targetIds, mode: mode, settings: s, maxConcurrent: conc)
     }
 
     private func loadRandom(forceRefresh: Bool = false) async {
@@ -1089,13 +1121,18 @@ struct OpenListViewerView: View {
     let onPermDelete: (OpenListItem) -> Void
     let onItemReplaced: (String, OpenListItem) -> Void
     let onItemInserted: (Int, OpenListItem) -> Int
+    let onDeferItemToEnd: (String) -> Void
 
     @EnvironmentObject var settings: HubSettings
 
     @State private var loadedImage: UIImage?
     @State private var ambientImage: UIImage?
     @State private var loadFailed = false
+    @State private var corruptReason: String?
     @State private var reloadNonce = 0
+    @State private var deferredOnceIds: Set<String> = []
+    @State private var consecutiveAutoSkips = 0
+    @State private var lastDeferToastAt: Date = .distantPast
     @State private var isLoadingOriginal = false
     @State private var isShowingOriginal = false
     @State private var isBusyAction = false
@@ -1178,7 +1215,48 @@ struct OpenListViewerView: View {
                 )
                 .ignoresSafeArea()
 
-                if loadedImage == nil && !loadFailed {
+                if let reason = corruptReason, loadedImage == nil {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 40, weight: .semibold))
+                            .foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.22))
+                        Text("坏图提醒 · 非有效图片文件")
+                            .font(.system(size: 16.5, weight: .bold))
+                            .foregroundColor(.white)
+                        Text(currentItem?.displayName ?? "")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.white.opacity(0.84))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                        Text(reason)
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.6))
+                            .multilineTextAlignment(.center)
+                        if let it = currentItem {
+                            Button {
+                                Haptics.medium()
+                                if isTrashMode {
+                                    showPermDeleteAlert = true
+                                } else {
+                                    onDelete(it)
+                                }
+                            } label: {
+                                Label(isTrashMode ? "彻底删除此坏图" : "立即删除此坏图", systemImage: "trash.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 10)
+                                    .background(Color(red: 1.0, green: 0.27, blue: 0.23), in: Capsule())
+                            }
+                            .buttonStyle(LiquidPressButtonStyle())
+                            .padding(.top, 4)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 22)
+                    .frame(maxWidth: 320)
+                    .liquidGlassRounded(22, tint: Color.orange.opacity(0.14))
+                } else if loadedImage == nil && !loadFailed {
                     ProgressView().tint(.white).scaleEffect(1.25)
                 } else if loadFailed && loadedImage == nil {
                     Button {
@@ -1303,6 +1381,7 @@ struct OpenListViewerView: View {
         }
         .onDisappear {
             prefetchTask?.cancel()
+            OpenListAPI.shared.viewerPrefetchWindow.cancelAll()
             cancelPendingAction()
         }
         .alert("彻底删除网盘原文件？", isPresented: $showPermDeleteAlert) {
@@ -1450,6 +1529,8 @@ struct OpenListViewerView: View {
 
                     Button {
                         Haptics.light()
+                        deferredOnceIds.removeAll()
+                        consecutiveAutoSkips = 0
                         onRefresh()
                     } label: {
                         Label("换一批随机图", systemImage: "shuffle")
@@ -1616,17 +1697,31 @@ struct OpenListViewerView: View {
         }
     }
 
-    // MARK: - Loading & Single-Ahead Prefetch
+    // MARK: - Loading & Persistent Sliding-Window Prefetch (Zero-Stutter + Skip-to-Back)
+
+    private func updateSlidingPrefetchWindow() {
+        guard !items.isEmpty else { return }
+        let aheadCount = settings.isOpenListVPS ? 6 : 5
+        let nextMode = settings.isOpenListLAN ? "original" : "preview"
+        let conc = settings.isOpenListVPS ? 3 : 2
+        let upcomingIds: [String] = (1...aheadCount).compactMap { offset in
+            let idx = currentIndex + offset
+            return idx < items.count ? items[idx].id : nil
+        }
+        OpenListAPI.shared.viewerPrefetchWindow.update(ids: upcomingIds, mode: nextMode, settings: settings, maxConcurrent: conc)
+    }
 
     private func loadCurrentPhoto() async {
         guard let item = currentItem else { return }
-        prefetchTask?.cancel()
         let fileId = item.id
 
+        // Immediately advance the persistent sliding-window prefetcher WITHOUT cancelling still-upcoming downloads!
+        updateSlidingPrefetchWindow()
+
         // Instant memory-cache check:
-        // - In LAN mode, NEVER flash the blurry 360px grid thumb on the main canvas (avoids visual jump & double VisionKit OCR);
+        // - In LAN mode, NEVER flash the blurry 512px grid thumb on the main canvas (avoids visual jump & double VisionKit OCR);
         //   only show already-cached original immediately, and use cachedSmall strictly for the soft blurred ambient backdrop.
-        // - In VPS mode, keep cachedSmall as instant placeholder before the 1080p preview arrives.
+        // - In VPS mode, keep cachedSmall as instant placeholder before the 1280p preview arrives.
         let cachedOrig = OpenListAPI.shared.cachedOriginalImage(for: fileId)
         let cachedSmall = OpenListAPI.shared.cachedThumbOrPreviewImage(for: fileId)
         let instantHit = settings.isOpenListLAN ? cachedOrig : (cachedOrig ?? cachedSmall)
@@ -1635,6 +1730,7 @@ struct OpenListViewerView: View {
             loadedImage = instantHit
             ambientImage = cachedSmall ?? instantHit
             loadFailed = false
+            corruptReason = nil
             isShowingOriginal = (cachedOrig != nil)
             isLoadingOriginal = false
             visualRotation = 0
@@ -1642,60 +1738,130 @@ struct OpenListViewerView: View {
             highlightLiveText = false
         }
 
+        // Skip-to-back eligibility: if server hasn't cached this photo yet and other photos remain ahead,
+        // skip it to the tail immediately (<2ms HTTP 202) while server warms it in the background!
+        let canDefer = !isTrashMode
+            && items.count > 1
+            && currentIndex < items.count - 1
+            && !deferredOnceIds.contains(fileId)
+            && consecutiveAutoSkips < 6
+
         if settings.isOpenListLAN {
             // LAN mode: fetch crisp original DIRECTLY (0 thumb->original flash, 0 double layout/OCR!)
             if cachedOrig == nil {
                 await MainActor.run { isLoadingOriginal = true }
                 do {
-                    let orig = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "original", highPriority: true)
+                    let orig = try await OpenListAPI.shared.fetchImage(
+                        settings: settings,
+                        fileId: fileId,
+                        mode: "original",
+                        highPriority: true,
+                        deferIfMiss: canDefer
+                    )
                     if Task.isCancelled { return }
                     await MainActor.run {
                         guard currentItem?.id == fileId else { return }
+                        consecutiveAutoSkips = 0
                         loadedImage = orig
                         if ambientImage == nil { ambientImage = orig }
                         isShowingOriginal = true
                         isLoadingOriginal = false
                         loadFailed = false
+                        corruptReason = nil
                     }
                 } catch {
                     if Task.isCancelled { return }
+                    if case HubAPIError.warmingDeferred = error {
+                        await handleDeferredPhotoInViewer(fileId: fileId)
+                        return
+                    }
+                    if case HubAPIError.corruptImage(let reason) = error {
+                        await MainActor.run {
+                            guard currentItem?.id == fileId else { return }
+                            consecutiveAutoSkips = 0
+                            isLoadingOriginal = false
+                            loadedImage = nil
+                            ambientImage = nil
+                            loadFailed = false
+                            corruptReason = reason
+                        }
+                        return
+                    }
                     if case HubAPIError.httpError(let code, _) = error, code == 404 {
                         await handleMissingPhotoInViewer(fileId: fileId)
                         return
                     }
                     // Graceful fallback to preview if original failed transiently
-                    if let prev = try? await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true),
-                       !Task.isCancelled {
-                        await MainActor.run {
-                            guard currentItem?.id == fileId else { return }
-                            loadedImage = prev
-                            if ambientImage == nil { ambientImage = prev }
-                            isShowingOriginal = false
-                            isLoadingOriginal = false
-                            loadFailed = false
+                    do {
+                        let prev = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true)
+                        if !Task.isCancelled {
+                            await MainActor.run {
+                                guard currentItem?.id == fileId else { return }
+                                consecutiveAutoSkips = 0
+                                loadedImage = prev
+                                if ambientImage == nil { ambientImage = prev }
+                                isShowingOriginal = false
+                                isLoadingOriginal = false
+                                loadFailed = false
+                                corruptReason = nil
+                            }
                         }
-                    } else if !Task.isCancelled {
-                        await MainActor.run {
-                            guard currentItem?.id == fileId else { return }
-                            isLoadingOriginal = false
-                            if loadedImage == nil { loadFailed = true }
+                    } catch {
+                        if !Task.isCancelled {
+                            await MainActor.run {
+                                guard currentItem?.id == fileId else { return }
+                                isLoadingOriginal = false
+                                if case HubAPIError.corruptImage(let reason) = error {
+                                    loadedImage = nil
+                                    ambientImage = nil
+                                    loadFailed = false
+                                    corruptReason = reason
+                                } else if loadedImage == nil {
+                                    loadFailed = true
+                                }
+                            }
                         }
                     }
                 }
+            } else {
+                await MainActor.run { consecutiveAutoSkips = 0 }
             }
         } else {
-            // VPS mode: fast crisp 1080p preview (~80KB, 0ms cache hit on server when opened from grid!)
+            // VPS mode: fast crisp 1280p preview (~80-120KB, 0ms instant from sliding-window prefetch!)
             do {
-                let prev = try await OpenListAPI.shared.fetchImage(settings: settings, fileId: fileId, mode: "preview", highPriority: true)
+                let prev = try await OpenListAPI.shared.fetchImage(
+                    settings: settings,
+                    fileId: fileId,
+                    mode: "preview",
+                    highPriority: true,
+                    deferIfMiss: canDefer
+                )
                 if Task.isCancelled { return }
                 await MainActor.run {
                     guard currentItem?.id == fileId else { return }
+                    consecutiveAutoSkips = 0
                     loadedImage = prev
                     ambientImage = prev
                     loadFailed = false
+                    corruptReason = nil
                 }
             } catch {
                 if Task.isCancelled { return }
+                if case HubAPIError.warmingDeferred = error {
+                    await handleDeferredPhotoInViewer(fileId: fileId)
+                    return
+                }
+                if case HubAPIError.corruptImage(let reason) = error {
+                    await MainActor.run {
+                        guard currentItem?.id == fileId else { return }
+                        consecutiveAutoSkips = 0
+                        loadedImage = nil
+                        ambientImage = nil
+                        loadFailed = false
+                        corruptReason = reason
+                    }
+                    return
+                }
                 if case HubAPIError.httpError(let code, _) = error, code == 404 {
                     await handleMissingPhotoInViewer(fileId: fileId)
                     return
@@ -1706,20 +1872,18 @@ struct OpenListViewerView: View {
                 }
             }
         }
+    }
 
-        // Prefetch upcoming 2 photos AFTER current photo settles (cancellable on rapid swipe!)
-        // On LAN, preloading the next 2 originals in RAM makes consecutive swipe / delete / favorite 0ms instant!
-        let aheadCount = 2
-        let nextMode = settings.isOpenListLAN ? "original" : "preview"
-        let upcomingIds: [String] = (1...aheadCount).compactMap { offset in
-            let idx = currentIndex + offset
-            return idx < items.count ? items[idx].id : nil
-        }
-        let s = settings
-        prefetchTask = Task.detached(priority: .utility) {
-            for nextId in upcomingIds {
-                if Task.isCancelled { return }
-                _ = try? await OpenListAPI.shared.fetchImage(settings: s, fileId: nextId, mode: nextMode, highPriority: false)
+    private func handleDeferredPhotoInViewer(fileId: String) async {
+        await MainActor.run {
+            isLoadingOriginal = false
+            deferredOnceIds.insert(fileId)
+            consecutiveAutoSkips += 1
+            onDeferItemToEnd(fileId)
+            let now = Date()
+            if now.timeIntervalSince(lastDeferToastAt) > 6 {
+                lastDeferToastAt = now
+                showToast("未缓存图片已自动排后，优先展示已就绪图片")
             }
         }
     }

@@ -38,8 +38,12 @@ final class OpenListAPI: @unchecked Sendable {
     private let diskCacheDir: URL
     private let diskQueue = DispatchQueue(label: "com.immichhub.ol.diskcache", qos: .utility)
     private var diskWriteCounter = 0
-    private let diskCacheMaxBytes: Int64 = 200 * 1024 * 1024
-    private let diskCacheTargetBytes: Int64 = 140 * 1024 * 1024
+    private let diskCacheMaxBytes: Int64 = 320 * 1024 * 1024
+    private let diskCacheTargetBytes: Int64 = 220 * 1024 * 1024
+
+    // Persistent sliding-window concurrent prefetchers: keep in-flight upcoming photos alive across swipes/deletes!
+    let viewerPrefetchWindow = OpenListPrefetchWindow()
+    let gridPrefetchWindow = OpenListPrefetchWindow()
 
     private init() {
         let lanCfg = URLSessionConfiguration.default
@@ -77,12 +81,12 @@ final class OpenListAPI: @unchecked Sendable {
         apiCfg.waitsForConnectivity = true
         self.apiSession = URLSession(configuration: apiCfg)
 
-        imageCache.countLimit = 260
-        imageCache.totalCostLimit = 56 * 1024 * 1024
-        originalCache.countLimit = 8
-        originalCache.totalCostLimit = 96 * 1024 * 1024
-        rawOrigCache.countLimit = 4
-        rawOrigCache.totalCostLimit = 48 * 1024 * 1024
+        imageCache.countLimit = 300
+        imageCache.totalCostLimit = 72 * 1024 * 1024
+        originalCache.countLimit = 10
+        originalCache.totalCostLimit = 180 * 1024 * 1024
+        rawOrigCache.countLimit = 8
+        rawOrigCache.totalCostLimit = 96 * 1024 * 1024
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -447,9 +451,30 @@ final class OpenListAPI: @unchecked Sendable {
         return nil
     }
 
-    // MARK: - Media Fetch (Coalesced, Cancellable, Priority-Aware, Off-Thread Decoded)
+    // MARK: - Media Fetch (Coalesced, Cancellable, Priority-Aware, Skip-to-Back & Corrupt-Aware)
 
-    func fetchImage(settings: HubSettings, fileId: String, mode: String, highPriority: Bool = false) async throws -> UIImage {
+    func isCachedLocally(fileId: String, mode: String) -> Bool {
+        let buster = cacheBuster(for: fileId)
+        if cachedUIImageMemory(for: fileId, mode: mode, buster: buster) != nil {
+            return true
+        }
+        let candidates: [String]
+        switch mode {
+        case "thumb": candidates = ["thumb", "preview", "original"]
+        case "preview": candidates = ["preview", "original"]
+        default: candidates = ["original", "origraw"]
+        }
+        for c in candidates {
+            let key = buster.isEmpty ? "\(c)|\(fileId)" : "\(c)|\(fileId)|\(buster)"
+            let url = diskCacheDir.appendingPathComponent(Self.safeFileName(key))
+            if FileManager.default.fileExists(atPath: url.path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func fetchImage(settings: HubSettings, fileId: String, mode: String, highPriority: Bool = false, deferIfMiss: Bool = false) async throws -> UIImage {
         let buster = cacheBuster(for: fileId)
         if let hit = cachedUIImageMemory(for: fileId, mode: mode, buster: buster) {
             return hit
@@ -466,17 +491,28 @@ final class OpenListAPI: @unchecked Sendable {
             return diskHit
         }
 
-        let key = buster.isEmpty ? "\(mode)|\(fileId)" : "\(mode)|\(fileId)|\(buster)"
+        let baseKey = buster.isEmpty ? "\(mode)|\(fileId)" : "\(mode)|\(fileId)|\(buster)"
+        // If sliding-window prefetcher already started downloading this exact image, coalesce directly onto it!
+        // Otherwise, if deferIfMiss is requested, use a separate short-lived defer check so we don't poison normal fetches.
+        let useDeferKey: Bool = inFlightLock.withLock {
+            deferIfMiss && inFlight[baseKey] == nil
+        }
+        let key = useDeferKey ? (baseKey + "|defer") : baseKey
         let priority = highPriority ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
         let sess = session(for: settings, highPriority: highPriority)
 
         let entry: InFlightEntry = inFlightLock.withLock {
-            if let existing = inFlight[key] {
+            if let existing = inFlight[baseKey] {
+                existing.waiters += 1
+                return existing
+            }
+            if useDeferKey, let existing = inFlight[key] {
                 existing.waiters += 1
                 return existing
             }
             let t = Task<UIImage, Error> {
                 var path = "/api/openlist/media/\(fileId)?mode=\(mode)"
+                if useDeferKey { path += "&defer_miss=1" }
                 if !buster.isEmpty { path += "&t=\(buster)" }
                 var lastErr: Error = HubAPIError.invalidImage
                 let backoffsNs: [UInt64] = [900_000_000, 2_200_000_000]
@@ -485,32 +521,48 @@ final class OpenListAPI: @unchecked Sendable {
                     do {
                         let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: mode == "original" ? 120 : 65)
                         let (data, resp) = try await self.performDataRequest(req, using: sess, priority: priority)
-                        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                            let err = HubAPIError.httpError(code, Self.extractDetail(from: data) ?? "图片加载失败")
+                        guard let http = resp as? HTTPURLResponse else {
+                            throw HubAPIError.invalidImage
+                        }
+                        if http.statusCode == 202 {
+                            throw HubAPIError.warmingDeferred
+                        }
+                        if http.statusCode == 422 || http.value(forHTTPHeaderField: "X-Image-Corrupt") == "1" {
+                            throw HubAPIError.corruptImage(Self.extractDetail(from: data) ?? "该文件不是有效图片（可能已损坏）")
+                        }
+                        guard http.statusCode == 200 else {
+                            let err = HubAPIError.httpError(http.statusCode, Self.extractDetail(from: data) ?? "图片加载失败")
                             throw err
                         }
                         if Task.isCancelled { throw CancellationError() }
+                        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? Self.sniffMIME(from: data)
+                        if let nonImgReason = HubAPIError.looksLikeNonImage(data, mime: mime) {
+                            throw HubAPIError.corruptImage(nonImgReason)
+                        }
                         guard let img = await Self.decodeImageOffThread(data: data, maxPixelSize: maxPixelSize) else {
+                            if data.count < 64 * 1024 {
+                                throw HubAPIError.corruptImage("图片数据损坏，无法解析")
+                            }
                             throw HubAPIError.invalidImage
                         }
                         let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
                         let cache = (mode == "original") ? self.originalCache : self.imageCache
-                        cache.setObject(img, forKey: key as NSString, cost: max(1, cost))
+                        cache.setObject(img, forKey: baseKey as NSString, cost: max(1, cost))
                         if mode == "original" {
-                            let mime = http.value(forHTTPHeaderField: "Content-Type") ?? Self.sniffMIME(from: data)
                             let rawKey = buster.isEmpty ? "origraw|\(fileId)" : "origraw|\(fileId)|\(buster)"
                             self.rawOrigCache.setObject(RawMediaBox(data: data, mime: mime), forKey: rawKey as NSString, cost: data.count)
                             self.diskWrite(key: rawKey, data: data)
                         } else {
-                            self.diskWrite(key: key, data: data)
+                            self.diskWrite(key: baseKey, data: data)
                         }
                         return img
                     } catch {
                         lastErr = error
                         if Task.isCancelled { throw error }
                         if let urlErr = error as? URLError, urlErr.code == .cancelled { throw error }
-                        // Never retry 4xx (e.g. 404 ghost file evicted by server) -> zero wasted traffic!
+                        if case HubAPIError.warmingDeferred = error { throw error }
+                        if case HubAPIError.corruptImage = error { throw error }
+                        // Never retry 4xx (e.g. 404 ghost file evicted by server, 422 corrupt image) -> zero wasted traffic!
                         if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 { throw error }
                         if attempt < backoffsNs.count {
                             try? await Task.sleep(nanoseconds: backoffsNs[attempt])
@@ -542,6 +594,9 @@ final class OpenListAPI: @unchecked Sendable {
                 entry.task.cancel()
                 if self.inFlight[key] === entry {
                     self.inFlight.removeValue(forKey: key)
+                }
+                if self.inFlight[baseKey] === entry {
+                    self.inFlight.removeValue(forKey: baseKey)
                 }
             }
             self.inFlightLock.unlock()
@@ -602,12 +657,20 @@ final class OpenListAPI: @unchecked Sendable {
                 let req = try makeRequest(settings: settings, path: path, method: "GET", timeout: 150)
                 let (data, resp) = try await performDataRequest(req, using: session(for: settings, highPriority: true), priority: URLSessionTask.highPriority)
                 if Task.isCancelled { throw CancellationError() }
-                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    let err = HubAPIError.httpError(code, Self.extractDetail(from: data) ?? "下载原图失败")
+                guard let http = resp as? HTTPURLResponse else {
+                    throw HubAPIError.invalidImage
+                }
+                if http.statusCode == 422 || http.value(forHTTPHeaderField: "X-Image-Corrupt") == "1" {
+                    throw HubAPIError.corruptImage(Self.extractDetail(from: data) ?? "该文件不是有效图片（可能已损坏）")
+                }
+                guard http.statusCode == 200 else {
+                    let err = HubAPIError.httpError(http.statusCode, Self.extractDetail(from: data) ?? "下载原图失败")
                     throw err
                 }
                 let mime = http.value(forHTTPHeaderField: "Content-Type") ?? Self.sniffMIME(from: data)
+                if let nonImgReason = HubAPIError.looksLikeNonImage(data, mime: mime) {
+                    throw HubAPIError.corruptImage(nonImgReason)
+                }
                 rawOrigCache.setObject(RawMediaBox(data: data, mime: mime), forKey: rawKey as NSString, cost: data.count)
                 diskWrite(key: rawKey, data: data)
                 return (data, mime)
@@ -615,6 +678,7 @@ final class OpenListAPI: @unchecked Sendable {
                 lastErr = error
                 if Task.isCancelled { throw error }
                 if let urlErr = error as? URLError, urlErr.code == .cancelled { throw error }
+                if case HubAPIError.corruptImage = error { throw error }
                 if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 { throw error }
                 if attempt < backoffsNs.count {
                     try? await Task.sleep(nanoseconds: backoffsNs[attempt])
@@ -922,5 +986,97 @@ final class OpenListAPI: @unchecked Sendable {
             return decoded
         }
         return try decodeJSON(OpenListTokenSyncResult.self, data: data, response: resp)
+    }
+}
+
+/// Sliding-window concurrent prefetcher for OpenList browsing:
+/// - Keeps in-flight downloads for upcoming photos ALIVE across swipes/deletes/favorites (never kills 80%-done downloads!).
+/// - Cancels ONLY tasks that have left the lookahead window.
+/// - Runs bounded concurrency (e.g. 3 concurrent on VPS, 2 on LAN) so fast screening stays 0ms instant!
+final class OpenListPrefetchWindow: @unchecked Sendable {
+    private struct Item {
+        let key: String
+        let fileId: String
+        let mode: String
+        let settings: HubSettings
+    }
+
+    private let lock = NSLock()
+    private var running: [String: Task<Void, Never>] = [:]
+    private var queue: [Item] = []
+    private var desiredKeys: Set<String> = []
+    private var maxConcurrent: Int = 2
+
+    func update(ids: [String], mode: String, settings: HubSettings, maxConcurrent: Int) {
+        let cap = max(1, min(4, maxConcurrent))
+        var orderedKeys: [String] = []
+        var desired = Set<String>()
+        var nextQueue: [Item] = []
+
+        for fid in ids where !fid.isEmpty {
+            let k = "\(mode)|\(fid)"
+            if desired.insert(k).inserted {
+                orderedKeys.append(k)
+                if !OpenListAPI.shared.isCachedLocally(fileId: fid, mode: mode) {
+                    nextQueue.append(Item(key: k, fileId: fid, mode: mode, settings: settings))
+                }
+            }
+        }
+
+        var toCancel: [Task<Void, Never>] = []
+        lock.lock()
+        self.maxConcurrent = cap
+        self.desiredKeys = desired
+        for (k, task) in running where !desired.contains(k) {
+            toCancel.append(task)
+            running.removeValue(forKey: k)
+        }
+        self.queue = nextQueue.filter { running[$0.key] == nil }
+        pumpLocked()
+        lock.unlock()
+
+        for t in toCancel {
+            t.cancel()
+        }
+    }
+
+    func cancelAll() {
+        lock.lock()
+        let tasks = Array(running.values)
+        running.removeAll()
+        queue.removeAll()
+        desiredKeys.removeAll()
+        lock.unlock()
+        for t in tasks {
+            t.cancel()
+        }
+    }
+
+    private func pumpLocked() {
+        while running.count < maxConcurrent && !queue.isEmpty {
+            let next = queue.removeFirst()
+            guard desiredKeys.contains(next.key), running[next.key] == nil else { continue }
+            if OpenListAPI.shared.isCachedLocally(fileId: next.fileId, mode: next.mode) {
+                continue
+            }
+            let task = Task.detached(priority: .utility) { [weak self] in
+                _ = try? await OpenListAPI.shared.fetchImage(
+                    settings: next.settings,
+                    fileId: next.fileId,
+                    mode: next.mode,
+                    highPriority: false,
+                    deferIfMiss: false
+                )
+                self?.onTaskFinished(key: next.key)
+            }
+            running[next.key] = task
+        }
+    }
+
+    private func onTaskFinished(key: String) {
+        lock.lock()
+        running.removeValue(forKey: key)
+        pumpLocked()
+        lock.unlock()
     }
 }
