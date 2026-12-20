@@ -667,15 +667,16 @@ final class OpenListAPI: @unchecked Sendable {
         }
     }
 
-    func fetchRandom(settings: HubSettings, count: Int, exclude: [String] = []) async throws -> [OpenListItem] {
+    func fetchRandom(settings: HubSettings, count: Int, exclude: [String] = [], forceRefresh: Bool = false) async throws -> [OpenListItem] {
         if exclude.isEmpty {
-            let req = try makeRequest(settings: settings, path: "/api/openlist/random?count=\(count)", method: "GET", timeout: 20)
+            let suffix = forceRefresh ? "&refresh=1" : ""
+            let req = try makeRequest(settings: settings, path: "/api/openlist/random?count=\(count)\(suffix)", method: "GET", timeout: 20)
             let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
             return try decodeJSON([OpenListItem].self, data: data, response: resp)
         }
         var req = try makeRequest(settings: settings, path: "/api/openlist/random", method: "POST", timeout: 20)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["count": count, "exclude": exclude])
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["count": count, "exclude": exclude, "append": true])
         let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
         return try decodeJSON([OpenListItem].self, data: data, response: resp)
     }

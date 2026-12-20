@@ -32,6 +32,7 @@ struct PhotoViewerView: View {
     let onRestore: (AssetItem) -> Void
     let onPermDelete: (AssetItem) -> Void
     let onAssetReplaced: (String, String) -> Void
+    var onNeedMore: (() -> Void)? = nil
 
     @EnvironmentObject var settings: HubSettings
 
@@ -201,6 +202,9 @@ struct PhotoViewerView: View {
         }
         .task(id: currentAsset?.id ?? "") {
             assetCats = nil
+            if !isTrashMode && currentIndex >= max(0, items.count - 8) {
+                onNeedMore?()
+            }
             guard settings.mode == .hubServer, let aid = currentAsset?.id else { return }
             let currentSettings = settings
             // Fetch asset categories immediately on dedicated apiSession — never blocked by 4K image download!

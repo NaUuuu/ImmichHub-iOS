@@ -323,15 +323,16 @@ final class HubAPI: @unchecked Sendable {
         return req
     }
 
-    // MARK: - Random Assets
-    func fetchRandom(settings: HubSettings) async throws -> [AssetItem] {
-        let sess = activeSession(for: settings)
+    // MARK: - Random Assets (Unified Persisted Feed + Immich Infinite Stream Mode)
+    func fetchRandom(settings: HubSettings, forceRefresh: Bool = false) async throws -> [AssetItem] {
         if settings.mode == .hubServer {
-            let req = try makeRequest(settings: settings, path: "/api/random?count=\(settings.randomCount)")
-            let (data, resp) = try await performDataRequest(req, using: sess, priority: URLSessionTask.highPriority)
+            let suffix = forceRefresh ? "&refresh=1" : ""
+            let req = try makeRequest(settings: settings, path: "/api/random?count=\(settings.randomCount)\(suffix)")
+            let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
             try validateHTTP(resp, data)
             return try JSONDecoder().decode([AssetItem].self, from: data)
         } else {
+            let sess = activeSession(for: settings)
             let req = try makeRequest(
                 settings: settings,
                 path: "/api/search/random",
@@ -342,6 +343,40 @@ final class HubAPI: @unchecked Sendable {
             try validateHTTP(resp, data)
             return parseImmichAssetArray(data)
         }
+    }
+
+    func fetchMoreRandom(settings: HubSettings, count: Int = 30, exclude: [String] = []) async throws -> [AssetItem] {
+        guard settings.mode == .hubServer else { return [] }
+        let req = try makeRequest(
+            settings: settings,
+            path: "/api/random/more",
+            method: "POST",
+            jsonBody: ["count": count, "exclude": exclude]
+        )
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode([AssetItem].self, from: data)
+    }
+
+    func fetchImmichStreamMode(settings: HubSettings) async throws -> Bool {
+        struct Resp: Codable { var enabled: Bool }
+        guard settings.mode == .hubServer else { return false }
+        let req = try makeRequest(settings: settings, path: "/api/random/stream-mode")
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
+        try validateHTTP(resp, data)
+        return try JSONDecoder().decode(Resp.self, from: data).enabled
+    }
+
+    func setImmichStreamMode(settings: HubSettings, enabled: Bool) async throws {
+        guard settings.mode == .hubServer else { return }
+        let req = try makeRequest(
+            settings: settings,
+            path: "/api/random/stream-mode",
+            method: "POST",
+            jsonBody: ["enabled": enabled]
+        )
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.highPriority)
+        try validateHTTP(resp, data)
     }
 
     // MARK: - Smart Classification & Synced Category Filtering (Dedicated Fast apiSession)

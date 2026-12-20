@@ -25,7 +25,8 @@ struct FlowTagLayout: Layout {
             rowHeight = max(rowHeight, sz.height)
         }
         maxRowWidth = max(maxRowWidth, curX > 0 ? curX - horizontalSpacing : 0)
-        return CGSize(width: min(maxWidth, maxRowWidth), height: curY + rowHeight)
+        let finalWidth = maxWidth.isFinite ? maxWidth : maxRowWidth
+        return CGSize(width: finalWidth, height: curY + rowHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -926,7 +927,7 @@ struct AssetCategoryEditorSheet: View {
         } else {
             let list = filteredCategories
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(editorGroups, id: \.0) { grp, title in
                         let items = list.filter { $0.group == grp }
                         if !items.isEmpty {
@@ -934,24 +935,27 @@ struct AssetCategoryEditorSheet: View {
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
-                .padding(.top, 4)
-                .padding(.bottom, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 28)
             }
         }
     }
 
     private func editorGroupSection(title: String, items: [ClassifyCategoryItem]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             Text(title)
                 .font(.system(size: 12.5, weight: .bold))
-                .foregroundColor(.white.opacity(0.65))
-            FlowTagLayout(horizontalSpacing: 7, verticalSpacing: 7) {
+                .foregroundColor(.white.opacity(0.68))
+            FlowTagLayout(horizontalSpacing: 7, verticalSpacing: 8) {
                 ForEach(items) { cat in
                     editorTagChip(cat)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func refreshEditorData() async {

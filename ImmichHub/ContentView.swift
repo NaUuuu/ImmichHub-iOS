@@ -41,6 +41,8 @@ struct ContentView: View {
     @State private var showClassifySheet = false
     @State private var classifyResp: ClassifyStatusResponse?
     @State private var lastFilterUpdatedAt: Int64 = 0
+    @State private var immichStreamMode = false
+    @State private var isAppendingStream = false
     @State private var showEmptyTrashAlert = false
     @State private var showDeleteSelectedAlert = false
 
@@ -174,9 +176,11 @@ struct ContentView: View {
             if appSpace == .immich && !hasLoadedImmichOnce {
                 hasLoadedImmichOnce = true
                 await refreshClassifyStatus(autoReloadOnRemoteChange: false)
-                await loadRandom()
+                await syncImmichStreamMode()
+                await loadRandom(forceRefresh: false)
             } else {
                 await refreshClassifyStatus(autoReloadOnRemoteChange: false)
+                await syncImmichStreamMode()
             }
             await refreshTrashCount()
         }
@@ -200,9 +204,11 @@ struct ContentView: View {
                     _ = await (r1, r2)
                     if appSpace == .immich && randomAssets.isEmpty {
                         await refreshClassifyStatus(autoReloadOnRemoteChange: false)
-                        await loadRandom()
+                        await syncImmichStreamMode()
+                        await loadRandom(forceRefresh: false)
                     } else if appSpace == .immich {
                         await refreshClassifyStatus(autoReloadOnRemoteChange: true)
+                        await syncImmichStreamMode()
                     }
                     await refreshTrashCount()
                 }
@@ -222,12 +228,15 @@ struct ContentView: View {
                     }
                     Task { await loadTrash(reset: true) }
                 },
-                onRefresh: { Task { await loadRandom() } },
+                onRefresh: { Task { await loadRandom(forceRefresh: true) } },
                 onDelete: { item in deleteRandomAsset(item) },
                 onRestore: { item in Task { await restoreTrash(ids: [item.id]) } },
                 onPermDelete: { item in Task { await permanentlyDeleteTrash(ids: [item.id]) } },
                 onAssetReplaced: { oldId, newId in
                     replaceAssetId(oldId: oldId, newId: newId)
+                },
+                onNeedMore: {
+                    Task { await appendMoreImmichRandom() }
                 }
             )
             .environmentObject(settings)
@@ -235,7 +244,7 @@ struct ContentView: View {
         .sheet(isPresented: $showClassifySheet) {
             ClassifyFilterPickerSheet(statusResp: $classifyResp) { updatedFilter, _ in
                 lastFilterUpdatedAt = updatedFilter.updated_at
-                Task { await loadRandom() }
+                Task { await loadRandom(forceRefresh: true) }
             }
             .environmentObject(settings)
             .presentationDetents([.medium, .large])
@@ -288,7 +297,7 @@ struct ContentView: View {
             if activeTab == .random {
                 Button {
                     Haptics.light()
-                    Task { await loadRandom() }
+                    Task { await loadRandom(forceRefresh: true) }
                 } label: {
                     HStack(spacing: 5) {
                         if isLoadingRandom {
@@ -480,6 +489,24 @@ struct ContentView: View {
                 }
                 .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
 
+                // Synced Immich Infinite Stream Mode Toggle
+                Button {
+                    Haptics.light()
+                    toggleImmichStreamMode()
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "infinity")
+                            .font(.system(size: 11.5, weight: .bold))
+                        Text(immichStreamMode ? "流式开" : "流式")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .frame(height: 31)
+                    .liquidGlassCapsule(tint: immichStreamMode ? Color.green.opacity(0.55) : .clear)
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.94))
+
                 if filter.isActive {
                     // Pinned Active Include Chips (Tap to Remove Immediately!)
                     ForEach(filter.include, id: \.self) { cid in
@@ -626,7 +653,7 @@ struct ContentView: View {
                     }
                     lastFilterUpdatedAt = res.filter.updated_at
                 }
-                await loadRandom()
+                await loadRandom(forceRefresh: true)
             } catch {
                 await MainActor.run {
                     showToast("切换分类失败: \(error.localizedDescription)")
@@ -695,6 +722,11 @@ struct ContentView: View {
                 LazyVGrid(columns: gridColumns, spacing: 8) {
                     ForEach(Array(randomAssets.enumerated()), id: \.element.id) { idx, item in
                         randomTile(item: item, index: idx)
+                            .onAppear {
+                                if immichStreamMode && idx >= max(0, randomAssets.count - 10) {
+                                    Task { await appendMoreImmichRandom() }
+                                }
+                            }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -704,7 +736,7 @@ struct ContentView: View {
         }
         .refreshable {
             await refreshClassifyStatus(autoReloadOnRemoteChange: false)
-            await loadRandom()
+            await loadRandom(forceRefresh: true)
         }
     }
 
@@ -910,12 +942,60 @@ struct ContentView: View {
         .liquidGlassCapsule()
     }
 
-    // MARK: - Data Operations
-    private func loadRandom() async {
+    // MARK: - Data Operations (Unified No-Startup-Refresh + Immich Infinite Stream)
+    private func syncImmichStreamMode() async {
+        guard settings.mode == .hubServer else { return }
+        if let enabled = try? await HubAPI.shared.fetchImmichStreamMode(settings: settings) {
+            await MainActor.run {
+                immichStreamMode = enabled
+            }
+        }
+    }
+
+    private func toggleImmichStreamMode() {
+        let next = !immichStreamMode
+        immichStreamMode = next
+        showToast(next ? "已开启无限流式浏览：滑动到底部自动续补" : "已关闭无限流式浏览")
+        let s = settings
+        Task {
+            try? await HubAPI.shared.setImmichStreamMode(settings: s, enabled: next)
+            if next && randomAssets.count < 30 {
+                await appendMoreImmichRandom()
+            }
+        }
+    }
+
+    private func appendMoreImmichRandom() async {
+        guard immichStreamMode, settings.mode == .hubServer, !isAppendingStream else { return }
+        await MainActor.run { isAppendingStream = true }
+        defer { Task { @MainActor in isAppendingStream = false } }
+        let recentIds = Array(randomAssets.suffix(160).map { $0.id })
+        do {
+            let more = try await HubAPI.shared.fetchMoreRandom(settings: settings, count: 30, exclude: recentIds)
+            if more.isEmpty { return }
+            await MainActor.run {
+                let seen = Set(randomAssets.map { $0.id })
+                let toAdd = more.filter { !seen.contains($0.id) }
+                if !toAdd.isEmpty {
+                    randomAssets.append(contentsOf: toAdd)
+                }
+                // Sliding-window memory cap in viewer so endless sessions keep RAM flat
+                if viewerOpen && !viewerIsTrash && randomAssets.count > 220 && viewerIndex > 120 {
+                    let dropN = 50
+                    randomAssets.removeFirst(dropN)
+                    viewerIndex = max(0, viewerIndex - dropN)
+                }
+            }
+        } catch {
+            // Silent retry on next scroll/swipe
+        }
+    }
+
+    private func loadRandom(forceRefresh: Bool = false) async {
         isLoadingRandom = true
         errorMessage = nil
         do {
-            let list = try await HubAPI.shared.fetchRandom(settings: settings)
+            let list = try await HubAPI.shared.fetchRandom(settings: settings, forceRefresh: forceRefresh)
             await MainActor.run {
                 randomAssets = list
                 if viewerOpen && !viewerIsTrash {

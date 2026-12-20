@@ -242,7 +242,7 @@ struct OpenListSpaceView: View {
                     viewerOpen = false
                     showFavoritesSheet = true
                 },
-                onRefresh: { Task { await loadRandom() } },
+                onRefresh: { Task { await loadRandom(forceRefresh: true) } },
                 onDelete: { item in deleteRandomItem(item) },
                 onFavorite: { item in favoriteRandomItem(item) },
                 onRestore: { item in Task { await restoreTrash(ids: [item.id]) } },
@@ -415,7 +415,7 @@ struct OpenListSpaceView: View {
             if subTab == .random {
                 Button {
                     Haptics.light()
-                    Task { await loadRandom() }
+                    Task { await loadRandom(forceRefresh: true) }
                 } label: {
                     ZStack {
                         if isLoadingRandom {
@@ -591,7 +591,7 @@ struct OpenListSpaceView: View {
 
                         if indexedCount > 0 {
                             Button("抽取下一批") {
-                                Task { await loadRandom() }
+                                Task { await loadRandom(forceRefresh: true) }
                             }
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white)
@@ -784,7 +784,7 @@ struct OpenListSpaceView: View {
         if subTab == .trash {
             await loadTrash()
         } else {
-            await loadRandom()
+            await loadRandom(forceRefresh: true)
         }
         startScanPollerIfNeeded()
     }
@@ -834,19 +834,33 @@ struct OpenListSpaceView: View {
         }
     }
 
-    private func loadRandom() async {
+    private func preloadOpenListItems(_ items: [OpenListItem], limit: Int = 6) {
+        guard !items.isEmpty else { return }
+        let s = settings
+        let mode = s.isOpenListVPS ? "thumb" : "original"
+        let cap = s.isOpenListVPS ? min(limit, 8) : min(limit, 4)
+        let targets = Array(items.prefix(cap))
+        Task.detached(priority: .utility) {
+            for it in targets {
+                _ = try? await OpenListAPI.shared.fetchImage(settings: s, fileId: it.id, mode: mode, highPriority: false)
+            }
+        }
+    }
+
+    private func loadRandom(forceRefresh: Bool = false) async {
         guard !settings.olNormalizedBaseURL.isEmpty else {
             await MainActor.run { errorMessage = "请先在设置中配置 VPS 网盘地址或连接家庭局域网" }
             return
         }
         await MainActor.run { isLoadingRandom = true; errorMessage = nil }
         do {
-            let list = try await OpenListAPI.shared.fetchRandom(settings: settings, count: settings.randomCount)
+            let list = try await OpenListAPI.shared.fetchRandom(settings: settings, count: settings.randomCount, forceRefresh: forceRefresh)
             await MainActor.run {
                 randomItems = list
                 isLoadingRandom = false
                 refreshToken += 1
             }
+            preloadOpenListItems(list, limit: 8)
         } catch {
             await MainActor.run {
                 isLoadingRandom = false
@@ -961,6 +975,7 @@ struct OpenListSpaceView: View {
                 let toAppend = fresh.filter { !seen.contains($0.id) }
                 if !toAppend.isEmpty {
                     randomItems.append(contentsOf: toAppend)
+                    preloadOpenListItems(toAppend, limit: 6)
                 }
             }
         } catch {
