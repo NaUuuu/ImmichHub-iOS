@@ -217,6 +217,7 @@ struct ContentView: View {
                     async let r2: Void = NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
                     _ = await (r1, r2)
                     VPSFavoriteDownloadManager.shared.triggerIfLANReady(settings: settings, forceResetBackoff: true)
+                    LocalDownloadsManager.shared.purgeExpiredTrash()
                     if appSpace == .immich && randomAssets.isEmpty {
                         await refreshClassifyStatus(autoReloadOnRemoteChange: false)
                         await syncImmichStreamMode()

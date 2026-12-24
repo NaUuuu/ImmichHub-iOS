@@ -31,7 +31,12 @@ private struct DownloadedThumbTile: View {
     }
 }
 
-// MARK: - Unified Offline Downloads Space View (Batch Share / Batch Save / Batch Delete)
+enum DownloadsSubTab: String {
+    case downloads
+    case trash
+}
+
+// MARK: - Unified Offline Downloads Space View (Source Filter + Zero-Alert Delete + Countdown Recycle Bin + Immich Upload)
 
 struct DownloadsSpaceView: View {
     @EnvironmentObject var settings: HubSettings
@@ -39,12 +44,18 @@ struct DownloadsSpaceView: View {
     @ObservedObject private var vpsDownloads = VPSFavoriteDownloadManager.shared
     let onOpenSettings: () -> Void
 
+    @State private var subTab: DownloadsSubTab = .downloads
+    @State private var selectedSource: String? = nil // nil = 全部
     @State private var selectMode = false
     @State private var selectedIds: Set<String> = []
+    @State private var trashSelectMode = false
+    @State private var selectedTrashIds: Set<String> = []
+
     @State private var viewerOpen = false
+    @State private var viewerIsTrash = false
     @State private var viewerIndex = 0
     @State private var sharePayload: SharePayload?
-    @State private var showDeleteSelectedAlert = false
+    @State private var showEmptyTrashAlert = false
     @State private var showVPSQueueSheet = false
     @State private var uploadBatchItems: [DownloadedPhoto] = []
     @State private var showUploadSheet = false
@@ -56,22 +67,39 @@ struct DownloadsSpaceView: View {
         return Array(repeating: GridItem(.flexible(), spacing: 8), count: count)
     }
 
+    private var filteredItems: [DownloadedPhoto] {
+        downloads.items(filteredBy: selectedSource)
+    }
+
+    private var ttlShortLabel: String {
+        let m = downloads.trashTTLMinutes
+        if m >= 60 && m % 60 == 0 { return "\(m / 60)小时" }
+        return "\(m)分钟"
+    }
+
     var body: some View {
         ZStack {
-            gridContent
+            // Keep both Downloads & Trash grids mounted so switching tabs preserves scroll position cleanly
+            downloadsGridView
+                .opacity(subTab == .downloads ? 1 : 0)
+                .allowsHitTesting(subTab == .downloads)
+
+            trashGridView
+                .opacity(subTab == .trash ? 1 : 0)
+                .allowsHitTesting(subTab == .trash)
 
             // Progressive Top Blur Shield
             VStack(spacing: 0) {
                 LinearGradient(
                     stops: [
-                        .init(color: .black.opacity(0.78), location: 0.0),
-                        .init(color: .black.opacity(0.32), location: 0.55),
+                        .init(color: .black.opacity(0.82), location: 0.0),
+                        .init(color: .black.opacity(0.36), location: 0.58),
                         .init(color: .clear, location: 1.0)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 118)
+                .frame(height: (subTab == .downloads && !downloads.items.isEmpty) ? 156 : 118)
                 .allowsHitTesting(false)
                 Spacer()
             }
@@ -83,32 +111,71 @@ struct DownloadsSpaceView: View {
                     .padding(.horizontal, 12)
                     .padding(.top, 6)
 
+                if subTab == .downloads && !downloads.items.isEmpty {
+                    sourceFilterBar
+                        .padding(.top, 8)
+                }
+
                 Spacer()
 
                 if let msg = toastMessage {
+                    let hasDock = (subTab == .downloads && (selectMode || !selectedIds.isEmpty))
+                        || (subTab == .trash && (trashSelectMode || !selectedTrashIds.isEmpty))
                     Text(msg)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
                         .liquidGlassCapsule()
-                        .padding(.bottom, (selectMode || !selectedIds.isEmpty) ? 10 : 76)
+                        .padding(.bottom, hasDock ? 10 : 76)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                if selectMode || !selectedIds.isEmpty {
+                if subTab == .downloads && (selectMode || !selectedIds.isEmpty) {
                     batchActionDock
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 74)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if subTab == .trash && (trashSelectMode || !selectedTrashIds.isEmpty) {
+                    trashActionDock
                         .padding(.horizontal, 12)
                         .padding(.bottom, 74)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
         }
+        .onAppear {
+            downloads.purgeExpiredTrash()
+        }
+        .onChange(of: downloads.items.count) { _ in
+            if let src = selectedSource, downloads.items(filteredBy: src).isEmpty {
+                selectedSource = nil
+            }
+            let validIds = Set(filteredItems.map { $0.id })
+            selectedIds = selectedIds.intersection(validIds)
+            if filteredItems.isEmpty { selectMode = false }
+        }
+        .onChange(of: downloads.trashItems.count) { _ in
+            let validTrash = Set(downloads.trashItems.map { $0.id })
+            selectedTrashIds = selectedTrashIds.intersection(validTrash)
+            if downloads.trashItems.isEmpty { trashSelectMode = false }
+        }
         .fullScreenCover(isPresented: $viewerOpen) {
             DownloadedPhotoViewerView(
                 downloads: downloads,
+                sourceFilter: viewerIsTrash ? nil : selectedSource,
+                isTrashMode: viewerIsTrash,
                 currentIndex: $viewerIndex,
-                onClose: { viewerOpen = false }
+                onClose: { viewerOpen = false },
+                onOpenTrash: {
+                    viewerOpen = false
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        subTab = .trash
+                        selectMode = false
+                        selectedIds.removeAll()
+                    }
+                    downloads.purgeExpiredTrash()
+                }
             )
             .environmentObject(settings)
         }
@@ -125,78 +192,119 @@ struct DownloadsSpaceView: View {
                 downloads: downloads
             ) { summary in
                 selectedIds.removeAll()
-                if downloads.items.isEmpty { selectMode = false }
+                if filteredItems.isEmpty { selectMode = false }
                 showToast(summary)
             }
             .environmentObject(settings)
         }
-        .alert("删除所选本地图片？", isPresented: $showDeleteSelectedAlert) {
+        .alert("立即清空下载回收站？", isPresented: $showEmptyTrashAlert) {
             Button("取消", role: .cancel) {}
-            Button("确认删除", role: .destructive) {
-                let ids = selectedIds
-                let count = ids.count
-                downloads.deletePhotos(ids: ids)
-                selectedIds.removeAll()
-                if downloads.items.isEmpty {
-                    selectMode = false
-                }
+            Button("彻底清空", role: .destructive) {
+                let n = downloads.emptyTrash()
+                selectedTrashIds.removeAll()
+                trashSelectMode = false
                 Haptics.success()
-                showToast("已删除 \(count) 张本地图片")
+                showToast("已彻底清空 \(n) 张本地图片")
             }
         } message: {
-            Text("将从下载管理中永久删除选中的 \(selectedIds.count) 张本地图片（不影响服务器或网盘原图）。")
+            Text("将立刻永久删除下载回收站中的全部 \(downloads.trashItems.count) 张本地图片，无法恢复。")
         }
     }
 
     // MARK: - Top Bar
 
     private var topBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
-                Text("下载")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                Text("\(downloads.items.count)")
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(.white.opacity(0.22), in: Capsule())
-                if !downloads.items.isEmpty {
-                    Text("·")
-                        .foregroundColor(.white.opacity(0.35))
-                    Text(downloads.formattedTotalSize)
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                        .foregroundColor(.white.opacity(0.72))
-                        .lineLimit(1)
-                }
+        HStack(spacing: 6) {
+            // Left: Sub-tab Pill (下载 | 回收)
+            HStack(spacing: 2) {
+                subTabButton(title: "下载", count: downloads.items.count, tab: .downloads)
+                subTabButton(title: "回收", count: downloads.trashItems.count, tab: .trash)
             }
-            .padding(.horizontal, 13)
-            .frame(height: 42)
+            .padding(3)
             .liquidGlassCapsule()
 
             Spacer(minLength: 4)
 
-            if !downloads.items.isEmpty {
-                Button {
-                    Haptics.light()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                        selectMode.toggle()
-                        if !selectMode { selectedIds.removeAll() }
+            if subTab == .trash {
+                // Countdown auto-delete TTL picker
+                Menu {
+                    Section("自动彻底删除倒计时") {
+                        ForEach([5, 15, 30, 60, 180, 1440], id: \.self) { mins in
+                            Button {
+                                Haptics.light()
+                                downloads.setTrashTTL(minutes: mins)
+                                showToast("下载回收站自动删除已设为 \(formatTTLOption(mins))")
+                            } label: {
+                                HStack {
+                                    Text("\(formatTTLOption(mins))后自动删除")
+                                    if downloads.trashTTLMinutes == mins {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !downloads.trashItems.isEmpty {
+                        Divider()
+                        Button(role: .destructive) {
+                            Haptics.medium()
+                            showEmptyTrashAlert = true
+                        } label: {
+                            Label("立即清空回收站 (\(downloads.trashItems.count))", systemImage: "trash.slash")
+                        }
                     }
                 } label: {
-                    Text(selectMode ? "完成" : "多选")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .frame(height: 42)
-                        .contentShape(Capsule())
-                        .liquidGlassCapsule(tint: selectMode ? Color.blue.opacity(0.32) : .clear)
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(Color(red: 1.0, green: 0.72, blue: 0.28))
+                        Text(ttlShortLabel)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(height: 42)
+                    .contentShape(Capsule())
+                    .liquidGlassCapsule()
                 }
-                .buttonStyle(LiquidPressButtonStyle())
+
+                if !downloads.trashItems.isEmpty {
+                    Button {
+                        Haptics.light()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                            trashSelectMode.toggle()
+                            if !trashSelectMode { selectedTrashIds.removeAll() }
+                        }
+                    } label: {
+                        Text(trashSelectMode ? "完成" : "多选")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 13)
+                            .frame(height: 42)
+                            .contentShape(Capsule())
+                            .liquidGlassCapsule(tint: trashSelectMode ? Color.blue.opacity(0.32) : .clear)
+                    }
+                    .buttonStyle(LiquidPressButtonStyle())
+                }
+            } else {
+                if !filteredItems.isEmpty {
+                    Button {
+                        Haptics.light()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                            selectMode.toggle()
+                            if !selectMode { selectedIds.removeAll() }
+                        }
+                    } label: {
+                        Text(selectMode ? "完成" : "多选")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .frame(height: 42)
+                            .contentShape(Capsule())
+                            .liquidGlassCapsule(tint: selectMode ? Color.blue.opacity(0.32) : .clear)
+                    }
+                    .buttonStyle(LiquidPressButtonStyle())
+                }
             }
 
             Button {
@@ -212,6 +320,120 @@ struct DownloadsSpaceView: View {
             }
             .buttonStyle(LiquidPressButtonStyle())
         }
+    }
+
+    private func subTabButton(title: String, count: Int, tab: DownloadsSubTab) -> some View {
+        let active = (subTab == tab)
+        return Button {
+            Haptics.light()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                subTab = tab
+                selectMode = false
+                selectedIds.removeAll()
+                trashSelectMode = false
+                selectedTrashIds.removeAll()
+            }
+            if tab == .trash {
+                downloads.purgeExpiredTrash()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: active ? .bold : .medium))
+                    .foregroundColor(active ? .white : .white.opacity(0.68))
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundColor(active ? .white : .white.opacity(0.72))
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1)
+                        .background(
+                            (tab == .trash && count > 0 ? Color.orange.opacity(active ? 0.45 : 0.28) : Color.white.opacity(active ? 0.24 : 0.14)),
+                            in: Capsule()
+                        )
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .background(active ? Color.white.opacity(0.20) : Color.clear, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func formatTTLOption(_ mins: Int) -> String {
+        if mins >= 60 && mins % 60 == 0 { return "\(mins / 60) 小时" }
+        return "\(mins) 分钟"
+    }
+
+    // MARK: - Source Category Filter Bar
+
+    private var sourceFilterBar: some View {
+        let sources = downloads.availableSources
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                sourceFilterPill(
+                    title: "全部",
+                    count: downloads.items.count,
+                    sizeText: downloads.formattedTotalSize,
+                    isSelected: selectedSource == nil
+                ) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                        selectedSource = nil
+                        selectedIds.removeAll()
+                    }
+                }
+
+                ForEach(sources, id: \.source) { entry in
+                    sourceFilterPill(
+                        title: entry.source,
+                        count: entry.count,
+                        sizeText: nil,
+                        isSelected: selectedSource == entry.source
+                    ) {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                            selectedSource = (selectedSource == entry.source) ? nil : entry.source
+                            selectedIds.removeAll()
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func sourceFilterPill(title: String, count: Int, sizeText: String?, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.light()
+            action()
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: isSelected ? .bold : .semibold))
+                    .foregroundColor(isSelected ? .white : .white.opacity(0.78))
+                Text("\(count)")
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundColor(isSelected ? .white : .white.opacity(0.66))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.white.opacity(isSelected ? 0.26 : 0.12), in: Capsule())
+                if let sz = sizeText, !sz.isEmpty {
+                    Text(sz)
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundColor(.white.opacity(0.58))
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 32)
+            .liquidGlassCapsule(tint: isSelected ? Color.blue.opacity(0.34) : .clear)
+            .overlay(
+                Capsule()
+                    .strokeBorder(isSelected ? Color(red: 0.35, green: 0.78, blue: 1.0).opacity(0.65) : .clear, lineWidth: 1)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(LiquidPressButtonStyle(scale: 0.95))
     }
 
     // MARK: - Pending VPS Downloads Banner
@@ -308,10 +530,11 @@ struct DownloadsSpaceView: View {
         return "当前未在局域网网盘模式，切回局域网后自动下载并删原图"
     }
 
-    // MARK: - Grid
+    // MARK: - Downloads Grid
 
-    private var gridContent: some View {
-        ScrollView {
+    private var downloadsGridView: some View {
+        let displayItems = filteredItems
+        return ScrollView {
             VStack(spacing: 0) {
                 vpsPendingBanner
 
@@ -323,7 +546,7 @@ struct DownloadsSpaceView: View {
                         Text("暂无已下载的图片")
                             .font(.headline)
                             .foregroundColor(.white.opacity(0.72))
-                        Text("在 Immich、网盘筛选或 AI 去背中点击「下载」，或在 VPS 模式下点击「收藏」并切回局域网，图片会保存在此处，支持离线编辑、批量分享删除及上传到 Immich")
+                        Text("在 Immich、网盘筛选或 AI 去背中点击「下载」，或在 VPS 模式下点击「收藏」并切回局域网，图片会保存在此处，支持按来源分类、离线编辑、回收站防误删及上传到 Immich")
                             .font(.caption)
                             .foregroundColor(.white.opacity(0.45))
                             .multilineTextAlignment(.center)
@@ -331,9 +554,19 @@ struct DownloadsSpaceView: View {
                     }
                     .padding(.top, vpsDownloads.items.isEmpty ? 100 : 48)
                     .padding(.horizontal, 34)
+                } else if displayItems.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 38, weight: .light))
+                            .foregroundColor(.white.opacity(0.35))
+                        Text("该来源分类暂无图片")
+                            .font(.headline)
+                            .foregroundColor(.white.opacity(0.72))
+                    }
+                    .padding(.top, 96)
                 } else {
                     LazyVGrid(columns: gridColumns, spacing: 8) {
-                        ForEach(Array(downloads.items.enumerated()), id: \.element.id) { idx, item in
+                        ForEach(Array(displayItems.enumerated()), id: \.element.id) { idx, item in
                             let selected = selectedIds.contains(item.id)
                             Color.clear
                                 .aspectRatio(1, contentMode: .fit)
@@ -385,6 +618,7 @@ struct DownloadsSpaceView: View {
                                         if selected { selectedIds.remove(item.id) }
                                         else { selectedIds.insert(item.id) }
                                     } else {
+                                        viewerIsTrash = false
                                         viewerIndex = idx
                                         viewerOpen = true
                                     }
@@ -401,27 +635,130 @@ struct DownloadsSpaceView: View {
                     .padding(.horizontal, 10)
                 }
             }
-            .padding(.top, 64)
+            .padding(.top, downloads.items.isEmpty ? 64 : 104)
             .padding(.bottom, selectMode ? 148 : 96)
         }
     }
 
-    // MARK: - Floating Batch Action Dock
+    // MARK: - Downloads Recycle Bin Grid (Live Countdown Auto-Purge)
+
+    private var trashGridView: some View {
+        ScrollView {
+            if downloads.trashItems.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "trash.circle")
+                        .font(.system(size: 44, weight: .light))
+                        .foregroundColor(.white.opacity(0.35))
+                    Text("下载回收站为空")
+                        .font(.headline)
+                        .foregroundColor(.white.opacity(0.72))
+                    Text("在下载页面删除的图片会先暂存在此处，默认 \(ttlShortLabel) 后自动彻底删除；倒计时结束前可随时一键恢复")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.45))
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(3)
+                }
+                .padding(.top, 155)
+                .padding(.horizontal, 34)
+            } else {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    let nowTs = context.date.timeIntervalSince1970
+                    LazyVGrid(columns: gridColumns, spacing: 8) {
+                        ForEach(Array(downloads.trashItems.enumerated()), id: \.element.id) { idx, tItem in
+                            let selected = selectedTrashIds.contains(tItem.id)
+                            Color.clear
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay(
+                                    DownloadedThumbTile(item: tItem.photo, downloads: downloads)
+                                        .allowsHitTesting(false)
+                                )
+                                .overlay(alignment: .topLeading) {
+                                    Text(tItem.photo.source)
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundColor(.white.opacity(0.9))
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 2.5)
+                                        .background(Color.black.opacity(0.58), in: Capsule())
+                                        .padding(6)
+                                }
+                                .overlay(alignment: .bottomLeading) {
+                                    HStack(spacing: 3.5) {
+                                        Image(systemName: "clock")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                        Text(tItem.remainingBadge(at: nowTs))
+                                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.orange.opacity(0.78), in: Capsule())
+                                    .padding(6)
+                                }
+                                .overlay(alignment: .topTrailing) {
+                                    if trashSelectMode {
+                                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 22))
+                                            .foregroundStyle(selected ? .white : .white.opacity(0.75), selected ? Color.blue : Color.black.opacity(0.45))
+                                            .padding(7)
+                                    }
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(selected ? Color.blue : .white.opacity(0.08), lineWidth: selected ? 2.5 : 0.7)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .onTapGesture {
+                                    Haptics.light()
+                                    if trashSelectMode {
+                                        if selected { selectedTrashIds.remove(tItem.id) }
+                                        else { selectedTrashIds.insert(tItem.id) }
+                                    } else {
+                                        viewerIsTrash = true
+                                        viewerIndex = idx
+                                        viewerOpen = true
+                                    }
+                                }
+                                .onLongPressGesture(minimumDuration: 0.35) {
+                                    Haptics.medium()
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                                        trashSelectMode = true
+                                        selectedTrashIds.insert(tItem.id)
+                                    }
+                                }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.top, 64)
+                    .padding(.bottom, trashSelectMode ? 148 : 96)
+                    .onChange(of: Int(nowTs)) { _ in
+                        if downloads.trashItems.contains(where: { $0.expireAt <= nowTs }) {
+                            downloads.purgeExpiredTrash()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Floating Batch Action Dock (Downloads)
 
     private var batchActionDock: some View {
-        HStack(spacing: 2) {
+        let currentVisible = filteredItems
+        let allSelected = !currentVisible.isEmpty && selectedIds.count == currentVisible.count
+        return HStack(spacing: 2) {
             Button {
                 Haptics.light()
-                if selectedIds.count == downloads.items.count {
+                if allSelected {
                     selectedIds.removeAll()
                 } else {
-                    selectedIds = Set(downloads.items.map { $0.id })
+                    selectedIds = Set(currentVisible.map { $0.id })
                 }
             } label: {
                 VStack(spacing: 2) {
-                    Image(systemName: selectedIds.count == downloads.items.count ? "checkmark.circle.fill" : "circle.grid.2x2")
+                    Image(systemName: allSelected ? "checkmark.circle.fill" : "circle.grid.2x2")
                         .font(.system(size: 14, weight: .semibold))
-                    Text(selectedIds.count == downloads.items.count ? "全不选" : "全选")
+                    Text(allSelected ? "全不选" : "全选")
                         .font(.system(size: 10.5, weight: .semibold))
                 }
                 .foregroundColor(.white)
@@ -435,7 +772,7 @@ struct DownloadsSpaceView: View {
             Button {
                 guard !selectedIds.isEmpty else { return }
                 Haptics.light()
-                let chosen = downloads.items.filter { selectedIds.contains($0.id) }
+                let chosen = currentVisible.filter { selectedIds.contains($0.id) }
                 guard !chosen.isEmpty else { return }
                 uploadBatchItems = chosen
                 showUploadSheet = true
@@ -518,8 +855,12 @@ struct DownloadsSpaceView: View {
 
             Button {
                 guard !selectedIds.isEmpty else { return }
-                Haptics.medium()
-                showDeleteSelectedAlert = true
+                let ids = selectedIds
+                let moved = downloads.softDeletePhotos(ids: ids)
+                selectedIds.removeAll()
+                if filteredItems.isEmpty { selectMode = false }
+                Haptics.light()
+                showToast("已移入回收站 \(moved) 张（\(ttlShortLabel)后自动删除）")
             } label: {
                 VStack(spacing: 2) {
                     Image(systemName: "trash.fill")
@@ -533,6 +874,102 @@ struct DownloadsSpaceView: View {
             }
             .buttonStyle(LiquidPressButtonStyle())
             .disabled(selectedIds.isEmpty || isBatchWorking)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 58)
+        .liquidGlassCapsule()
+    }
+
+    // MARK: - Floating Batch Action Dock (Trash)
+
+    private var trashActionDock: some View {
+        let allSelected = !downloads.trashItems.isEmpty && selectedTrashIds.count == downloads.trashItems.count
+        return HStack(spacing: 2) {
+            Button {
+                Haptics.light()
+                if allSelected {
+                    selectedTrashIds.removeAll()
+                } else {
+                    selectedTrashIds = Set(downloads.trashItems.map { $0.id })
+                }
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: allSelected ? "checkmark.circle.fill" : "circle.grid.2x2")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(allSelected ? "全不选" : "全选")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .frame(minWidth: 56, minHeight: 48)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+
+            GlassDivider()
+
+            Button {
+                guard !selectedTrashIds.isEmpty else { return }
+                let restored = downloads.restoreTrash(ids: selectedTrashIds)
+                selectedTrashIds.removeAll()
+                if downloads.trashItems.isEmpty { trashSelectMode = false }
+                Haptics.success()
+                showToast("已恢复 \(restored.count) 张图片到下载列表")
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("恢复")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                .frame(minWidth: 64, minHeight: 48)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(selectedTrashIds.isEmpty)
+
+            GlassDivider()
+
+            Button {
+                guard !selectedTrashIds.isEmpty else { return }
+                let purged = downloads.permanentlyDeleteTrash(ids: selectedTrashIds)
+                selectedTrashIds.removeAll()
+                if downloads.trashItems.isEmpty { trashSelectMode = false }
+                Haptics.light()
+                showToast("已彻底删除 \(purged) 张本地图片")
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "trash.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("彻底删除")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                .frame(minWidth: 66, minHeight: 48)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(selectedTrashIds.isEmpty)
+
+            GlassDivider()
+
+            Button {
+                guard !downloads.trashItems.isEmpty else { return }
+                Haptics.medium()
+                showEmptyTrashAlert = true
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "trash.slash.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("清空")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(.orange)
+                .frame(minWidth: 56, minHeight: 48)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(downloads.trashItems.isEmpty)
         }
         .padding(.horizontal, 6)
         .frame(height: 58)
@@ -561,8 +998,11 @@ private struct LocalEditorSession: Identifiable {
 struct DownloadedPhotoViewerView: View {
     @EnvironmentObject var settings: HubSettings
     @ObservedObject var downloads: LocalDownloadsManager
+    let sourceFilter: String?
+    let isTrashMode: Bool
     @Binding var currentIndex: Int
     let onClose: () -> Void
+    let onOpenTrash: () -> Void
 
     @State private var loadedImage: UIImage?
     @State private var ambientImage: UIImage?
@@ -578,11 +1018,29 @@ struct DownloadedPhotoViewerView: View {
     @State private var sharePayload: SharePayload?
     @State private var editorSession: LocalEditorSession?
     @State private var showUploadSheet = false
-    @State private var showDeleteAlert = false
+
+    private var displayedPhotos: [DownloadedPhoto] {
+        if isTrashMode {
+            return downloads.trashItems.map { $0.photo }
+        }
+        return downloads.items(filteredBy: sourceFilter)
+    }
 
     private var currentItem: DownloadedPhoto? {
-        guard currentIndex >= 0 && currentIndex < downloads.items.count else { return nil }
-        return downloads.items[currentIndex]
+        let list = displayedPhotos
+        guard currentIndex >= 0 && currentIndex < list.count else { return nil }
+        return list[currentIndex]
+    }
+
+    private var currentTrashItem: DownloadedTrashItem? {
+        guard isTrashMode, currentIndex >= 0 && currentIndex < downloads.trashItems.count else { return nil }
+        return downloads.trashItems[currentIndex]
+    }
+
+    private var ttlShortLabel: String {
+        let m = downloads.trashTTLMinutes
+        if m >= 60 && m % 60 == 0 { return "\(m / 60)小时" }
+        return "\(m)分钟"
     }
 
     var body: some View {
@@ -623,7 +1081,7 @@ struct DownloadedPhotoViewerView: View {
                         withAnimation(.easeInOut(duration: 0.2)) { showHUD.toggle() }
                     },
                     onSwipeLeft: {
-                        if currentIndex < downloads.items.count - 1 {
+                        if currentIndex < displayedPhotos.count - 1 {
                             Haptics.light()
                             currentIndex += 1
                         }
@@ -722,23 +1180,23 @@ struct DownloadedPhotoViewerView: View {
                     items: [cur],
                     downloads: downloads
                 ) { summary in
-                    if downloads.items.isEmpty {
+                    let rem = displayedPhotos
+                    if rem.isEmpty {
                         onClose()
-                    } else if currentIndex >= downloads.items.count {
-                        currentIndex = downloads.items.count - 1
+                    } else if currentIndex >= rem.count {
+                        currentIndex = rem.count - 1
                     }
                     showToast(summary)
                 }
                 .environmentObject(settings)
             }
         }
-        .alert("删除此本地图片？", isPresented: $showDeleteAlert) {
-            Button("取消", role: .cancel) {}
-            Button("删除", role: .destructive) {
-                deleteCurrent()
+        .onChange(of: displayedPhotos.count) { newCount in
+            if newCount == 0 {
+                onClose()
+            } else if currentIndex >= newCount {
+                currentIndex = newCount - 1
             }
-        } message: {
-            Text("仅从下载管理中删除该本地副本，不影响服务器或网盘原图。")
         }
     }
 
@@ -760,7 +1218,7 @@ struct DownloadedPhotoViewerView: View {
             .buttonStyle(LiquidPressButtonStyle())
 
             HStack(spacing: 6) {
-                Text("\(min(currentIndex + 1, max(1, downloads.items.count))) / \(downloads.items.count)")
+                Text("\(min(currentIndex + 1, max(1, displayedPhotos.count))) / \(displayedPhotos.count)")
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
                     .foregroundColor(.white)
                     .fixedSize()
@@ -770,13 +1228,25 @@ struct DownloadedPhotoViewerView: View {
                     .foregroundColor(.white.opacity(0.78))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(currentItem?.uploadedToImmich == true ? "已入库" : "离线")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(currentItem?.uploadedToImmich == true ? Color(red: 0.30, green: 0.90, blue: 0.45) : Color(red: 0.35, green: 0.78, blue: 1.0))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background((currentItem?.uploadedToImmich == true ? Color.green : Color.blue).opacity(0.24), in: Capsule())
-                    .fixedSize()
+                if isTrashMode, let tItem = currentTrashItem {
+                    TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
+                        Text(tItem.remainingBadge(at: ctx.date.timeIntervalSince1970))
+                            .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.68), in: Capsule())
+                            .fixedSize()
+                    }
+                } else {
+                    Text(currentItem?.uploadedToImmich == true ? "已入库" : (currentItem?.source ?? "离线"))
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(currentItem?.uploadedToImmich == true ? Color(red: 0.30, green: 0.90, blue: 0.45) : Color(red: 0.35, green: 0.78, blue: 1.0))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((currentItem?.uploadedToImmich == true ? Color.green : Color.blue).opacity(0.24), in: Capsule())
+                        .fixedSize()
+                }
             }
             .padding(.horizontal, 13)
             .frame(height: 44)
@@ -813,17 +1283,26 @@ struct DownloadedPhotoViewerView: View {
             .buttonStyle(LiquidPressButtonStyle())
 
             Menu {
-                Button {
-                    Haptics.light()
-                    showUploadSheet = true
-                } label: {
-                    Label("上传到 Immich", systemImage: "icloud.and.arrow.up")
-                }
+                if !isTrashMode {
+                    Button {
+                        Haptics.light()
+                        showUploadSheet = true
+                    } label: {
+                        Label("上传到 Immich", systemImage: "icloud.and.arrow.up")
+                    }
 
-                Button {
-                    Task { await openEditor() }
-                } label: {
-                    Label("裁剪与翻转编辑", systemImage: "crop")
+                    Button {
+                        Task { await openEditor() }
+                    } label: {
+                        Label("裁剪与翻转编辑", systemImage: "crop")
+                    }
+
+                    Button {
+                        Haptics.light()
+                        onOpenTrash()
+                    } label: {
+                        Label(downloads.trashItems.isEmpty ? "下载回收站" : "下载回收站 (\(downloads.trashItems.count))", systemImage: "clock.arrow.circlepath")
+                    }
                 }
 
                 Button {
@@ -875,95 +1354,136 @@ struct DownloadedPhotoViewerView: View {
         }
     }
 
-    // MARK: - Bottom Dock (Delete | Rotate L/R | Crop | Upload to Immich)
+    // MARK: - Bottom Dock (Normal: Zero-Alert Delete | Rotate | Crop | Upload; Trash: Permanent Delete | Restore)
 
+    @ViewBuilder
     private var bottomDock: some View {
-        HStack(spacing: 2) {
-            Button {
-                Haptics.medium()
-                showDeleteAlert = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "trash.fill")
-                        .font(.system(size: 15.5, weight: .semibold))
-                    Text("删除")
-                        .font(.system(size: 14, weight: .semibold))
+        if isTrashMode {
+            HStack(spacing: 6) {
+                Button {
+                    permanentlyDeleteCurrent()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "trash.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                        Text("彻底删除")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                    .frame(minWidth: 128, minHeight: 50)
+                    .background(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.16), in: Capsule())
+                    .contentShape(Capsule())
                 }
-                .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
-                .frame(minWidth: 74, minHeight: 50)
-                .background(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.15), in: Capsule())
-                .contentShape(Capsule())
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.93))
+
+                GlassDivider()
+
+                Button {
+                    restoreCurrent()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.uturn.backward.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                        Text("恢复原图")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                    .frame(minWidth: 128, minHeight: 50)
+                    .background(Color(red: 0.19, green: 0.82, blue: 0.35).opacity(0.16), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.93))
             }
-            .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
+            .padding(.horizontal, 8)
+            .frame(height: 60)
+            .liquidGlassCapsule()
+        } else {
+            HStack(spacing: 2) {
+                Button {
+                    softDeleteCurrent()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "trash.fill")
+                            .font(.system(size: 15.5, weight: .semibold))
+                        Text("删除")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                    .frame(minWidth: 74, minHeight: 50)
+                    .background(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.15), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
 
-            GlassDivider()
+                GlassDivider()
 
-            Button {
-                Task { await rotateCurrent(degrees: -90) }
-            } label: {
-                Image(systemName: "rotate.left")
-                    .font(.system(size: 17, weight: .semibold))
+                Button {
+                    Task { await rotateCurrent(degrees: -90) }
+                } label: {
+                    Image(systemName: "rotate.left")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 42, height: 50)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+                .disabled(isBusy)
+
+                Button {
+                    Task { await rotateCurrent(degrees: 90) }
+                } label: {
+                    Image(systemName: "rotate.right")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 42, height: 50)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+                .disabled(isBusy)
+
+                GlassDivider()
+
+                Button {
+                    Haptics.light()
+                    Task { await openEditor() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "crop")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("裁剪")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
                     .foregroundColor(.white)
-                    .frame(width: 42, height: 50)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(LiquidPressButtonStyle())
-            .disabled(isBusy)
-
-            Button {
-                Task { await rotateCurrent(degrees: 90) }
-            } label: {
-                Image(systemName: "rotate.right")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 42, height: 50)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(LiquidPressButtonStyle())
-            .disabled(isBusy)
-
-            GlassDivider()
-
-            Button {
-                Haptics.light()
-                Task { await openEditor() }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "crop")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("裁剪")
-                        .font(.system(size: 14, weight: .semibold))
+                    .frame(minWidth: 70, minHeight: 50)
+                    .contentShape(Capsule())
                 }
-                .foregroundColor(.white)
-                .frame(minWidth: 70, minHeight: 50)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
-            .disabled(isBusy)
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
+                .disabled(isBusy)
 
-            GlassDivider()
+                GlassDivider()
 
-            Button {
-                Haptics.light()
-                showUploadSheet = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "icloud.and.arrow.up")
-                        .font(.system(size: 15.5, weight: .semibold))
-                    Text("入库")
-                        .font(.system(size: 14, weight: .semibold))
+                Button {
+                    Haptics.light()
+                    showUploadSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "icloud.and.arrow.up")
+                            .font(.system(size: 15.5, weight: .semibold))
+                        Text("入库")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundColor(Color(red: 0.35, green: 0.85, blue: 1.0))
+                    .frame(minWidth: 74, minHeight: 50)
+                    .background(Color.blue.opacity(0.18), in: Capsule())
+                    .contentShape(Capsule())
                 }
-                .foregroundColor(Color(red: 0.35, green: 0.85, blue: 1.0))
-                .frame(minWidth: 74, minHeight: 50)
-                .background(Color.blue.opacity(0.18), in: Capsule())
-                .contentShape(Capsule())
+                .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
+                .disabled(isBusy)
             }
-            .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
-            .disabled(isBusy)
+            .padding(.horizontal, 6)
+            .frame(height: 60)
+            .liquidGlassCapsule()
         }
-        .padding(.horizontal, 6)
-        .frame(height: 60)
-        .liquidGlassCapsule()
     }
 
     // MARK: - Actions
@@ -1024,7 +1544,7 @@ struct DownloadedPhotoViewerView: View {
     private func applyEdited(sourceItem: DownloadedPhoto, data: Data, saveAsNew: Bool, isPNG: Bool) async {
         do {
             let result = try await downloads.saveEditedPhoto(sourceItem: sourceItem, data: data, isPNG: isPNG, saveAsNew: saveAsNew)
-            if let newIdx = downloads.items.firstIndex(where: { $0.id == result.id }) {
+            if let newIdx = displayedPhotos.firstIndex(where: { $0.id == result.id }) {
                 currentIndex = newIdx
             }
             if let img = UIImage(data: data) {
@@ -1040,6 +1560,13 @@ struct DownloadedPhotoViewerView: View {
 
     private func shareCurrent() {
         guard let item = currentItem else { return }
+        if isTrashMode {
+            let url = downloads.fileURL(for: item)
+            if FileManager.default.fileExists(atPath: url.path) {
+                sharePayload = SharePayload(fileURLs: [url])
+            }
+            return
+        }
         let urls = downloads.shareURLs(for: [item.id])
         if !urls.isEmpty {
             sharePayload = SharePayload(fileURLs: urls)
@@ -1057,14 +1584,46 @@ struct DownloadedPhotoViewerView: View {
         }
     }
 
-    private func deleteCurrent() {
+    private func softDeleteCurrent() {
         guard let item = currentItem else { return }
-        downloads.deletePhotos(ids: [item.id])
-        Haptics.success()
-        if downloads.items.isEmpty {
+        downloads.softDeletePhotos(ids: [item.id])
+        Haptics.light()
+        let rem = displayedPhotos
+        if rem.isEmpty {
             onClose()
-        } else if currentIndex >= downloads.items.count {
-            currentIndex = downloads.items.count - 1
+        } else {
+            if currentIndex >= rem.count {
+                currentIndex = rem.count - 1
+            }
+            showToast("已移入回收站（\(ttlShortLabel)后自动删除）")
+        }
+    }
+
+    private func restoreCurrent() {
+        guard let item = currentItem else { return }
+        downloads.restoreTrash(ids: [item.id])
+        Haptics.success()
+        if downloads.trashItems.isEmpty {
+            onClose()
+        } else {
+            if currentIndex >= downloads.trashItems.count {
+                currentIndex = downloads.trashItems.count - 1
+            }
+            showToast("已恢复到下载列表最前")
+        }
+    }
+
+    private func permanentlyDeleteCurrent() {
+        guard let item = currentItem else { return }
+        downloads.permanentlyDeleteTrash(ids: [item.id])
+        Haptics.light()
+        if downloads.trashItems.isEmpty {
+            onClose()
+        } else {
+            if currentIndex >= downloads.trashItems.count {
+                currentIndex = downloads.trashItems.count - 1
+            }
+            showToast("已彻底删除")
         }
     }
 

@@ -30,6 +30,29 @@ struct DownloadedPhoto: Identifiable, Hashable, Codable {
     }
 }
 
+struct DownloadedTrashItem: Identifiable, Hashable, Codable {
+    var photo: DownloadedPhoto
+    var deletedAt: TimeInterval
+    var expireAt: TimeInterval
+
+    var id: String { photo.id }
+
+    func remainingSeconds(at now: TimeInterval = Date().timeIntervalSince1970) -> Int {
+        max(0, Int(ceil(expireAt - now)))
+    }
+
+    func remainingBadge(at now: TimeInterval = Date().timeIntervalSince1970) -> String {
+        let sec = remainingSeconds(at: now)
+        if sec <= 0 { return "即将删除" }
+        if sec < 60 { return "\(sec)秒后删" }
+        if sec < 3600 { return "\((sec + 59) / 60)分后删" }
+        let hrs = sec / 3600
+        let mins = (sec % 3600 + 59) / 60
+        if mins == 0 || mins == 60 { return "\(hrs + (mins == 60 ? 1 : 0))小时后删" }
+        return "\(hrs)时\(mins)分后删"
+    }
+}
+
 /// Unified local offline Downloads store shared across all modes (Immich, OpenList, AI Matting).
 /// Files live in Documents/ImmichHubDownloads/ so iOS never purges them like Caches/,
 /// and all editing (Rotate, Crop/Flip, Live Text OCR, Share, Batch Delete, Batch Export) runs 100% on-device.
@@ -37,12 +60,19 @@ struct DownloadedPhoto: Identifiable, Hashable, Codable {
 final class LocalDownloadsManager: ObservableObject {
     static let shared = LocalDownloadsManager()
 
+    static let defaultTrashTTLMinutes = 15
+    private static let trashTTLKey = "dlTrashTTLMinutes"
+
     @Published private(set) var items: [DownloadedPhoto] = []
+    @Published private(set) var trashItems: [DownloadedTrashItem] = []
+    @Published private(set) var trashTTLMinutes: Int = LocalDownloadsManager.defaultTrashTTLMinutes
 
     private let storeDir: URL
     private let indexURL: URL
+    private let trashIndexURL: URL
     private let thumbCache = NSCache<NSString, UIImage>()
     private let fullCache = NSCache<NSString, UIImage>()
+    private var reaperTask: Task<Void, Never>?
 
     private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -51,6 +81,12 @@ final class LocalDownloadsManager: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.storeDir = dir
         self.indexURL = dir.appendingPathComponent("index.json")
+        self.trashIndexURL = dir.appendingPathComponent("trash_index.json")
+
+        let savedTTL = UserDefaults.standard.integer(forKey: Self.trashTTLKey)
+        if savedTTL >= 1 {
+            self.trashTTLMinutes = savedTTL
+        }
 
         thumbCache.countLimit = 240
         thumbCache.totalCostLimit = 48 * 1024 * 1024
@@ -58,6 +94,8 @@ final class LocalDownloadsManager: ObservableObject {
         fullCache.totalCostLimit = 80 * 1024 * 1024
 
         loadIndex()
+        loadTrashIndex()
+        purgeExpiredTrash()
     }
 
     var totalBytes: Int64 {
@@ -66,6 +104,47 @@ final class LocalDownloadsManager: ObservableObject {
 
     var formattedTotalSize: String {
         ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    }
+
+    var availableSources: [(source: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for item in items {
+            let key = item.source.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = key.isEmpty ? "其他" : key
+            counts[normalized, default: 0] += 1
+        }
+        let preferredOrder = ["网盘收藏", "网盘", "Immich", "去背 PNG", "编辑"]
+        return counts.map { (source: $0.key, count: $0.value) }.sorted { a, b in
+            let ia = preferredOrder.firstIndex(of: a.source)
+            let ib = preferredOrder.firstIndex(of: b.source)
+            switch (ia, ib) {
+            case let (x?, y?): return x < y
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default:
+                if a.count != b.count { return a.count > b.count }
+                return a.source.localizedStandardCompare(b.source) == .orderedAscending
+            }
+        }
+    }
+
+    func items(filteredBy source: String?) -> [DownloadedPhoto] {
+        guard let src = source, !src.isEmpty else { return items }
+        return items.filter {
+            let key = $0.source.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (key.isEmpty ? "其他" : key) == src
+        }
+    }
+
+    func formattedSize(for list: [DownloadedPhoto]) -> String {
+        let sum = list.reduce(Int64(0)) { $0 + $1.fileSize }
+        return ByteCountFormatter.string(fromByteCount: sum, countStyle: .file)
+    }
+
+    func setTrashTTL(minutes: Int) {
+        let clamped = max(1, minutes)
+        trashTTLMinutes = clamped
+        UserDefaults.standard.set(clamped, forKey: Self.trashTTLKey)
     }
 
     func fileURL(for item: DownloadedPhoto) -> URL {
@@ -88,9 +167,33 @@ final class LocalDownloadsManager: ObservableObject {
         }
     }
 
+    private func loadTrashIndex() {
+        guard let data = try? Data(contentsOf: trashIndexURL),
+              let decoded = try? JSONDecoder().decode([DownloadedTrashItem].self, from: data) else {
+            trashItems = []
+            return
+        }
+        let fm = FileManager.default
+        let valid = decoded.filter { fm.fileExists(atPath: storeDir.appendingPathComponent($0.photo.fileName).path) }
+        trashItems = valid
+        if valid.count != decoded.count {
+            persistTrashIndex()
+        }
+    }
+
     private func persistIndex() {
         let snap = items
         let url = indexURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(snap) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private func persistTrashIndex() {
+        let snap = trashItems
+        let url = trashIndexURL
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(snap) {
                 try? data.write(to: url, options: .atomic)
@@ -234,8 +337,112 @@ final class LocalDownloadsManager: ObservableObject {
         return updated
     }
 
-    // MARK: - Delete (Single & Batch)
+    // MARK: - Delete & Local Virtual Recycle Bin (Zero-Alert Soft Delete + Countdown Auto-Purge)
 
+    /// Moves local photos to the Downloads Recycle Bin immediately (zero disk copy, zero alert),
+    /// scheduling automatic permanent deletion after `trashTTLMinutes`.
+    @discardableResult
+    func softDeletePhotos(ids: Set<String>) -> Int {
+        guard !ids.isEmpty else { return 0 }
+        let matched = items.filter { ids.contains($0.id) }
+        guard !matched.isEmpty else { return 0 }
+
+        let now = Date().timeIntervalSince1970
+        let expireAt = now + TimeInterval(max(1, trashTTLMinutes) * 60)
+        let wrapped = matched.map { DownloadedTrashItem(photo: $0, deletedAt: now, expireAt: expireAt) }
+
+        items.removeAll { ids.contains($0.id) }
+        trashItems.removeAll { ids.contains($0.id) }
+        trashItems.insert(contentsOf: wrapped, at: 0)
+        persistIndex()
+        persistTrashIndex()
+        armTrashReaper()
+        return matched.count
+    }
+
+    /// Restores trashed photos back to the front of the Downloads list immediately.
+    @discardableResult
+    func restoreTrash(ids: Set<String>) -> [DownloadedPhoto] {
+        guard !ids.isEmpty else { return [] }
+        let matched = trashItems.filter { ids.contains($0.id) }
+        guard !matched.isEmpty else { return [] }
+
+        let restoredPhotos = matched.map { $0.photo }
+        let restoredSet = Set(restoredPhotos.map { $0.id })
+        trashItems.removeAll { restoredSet.contains($0.id) }
+        items.removeAll { restoredSet.contains($0.id) }
+        items.insert(contentsOf: restoredPhotos, at: 0)
+        persistIndex()
+        persistTrashIndex()
+        armTrashReaper()
+        return restoredPhotos
+    }
+
+    /// Permanently removes matching photos from the Downloads Recycle Bin & deletes their files on disk.
+    @discardableResult
+    func permanentlyDeleteTrash(ids: Set<String>) -> Int {
+        guard !ids.isEmpty else { return 0 }
+        let targets = trashItems.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else { return 0 }
+        for t in targets {
+            invalidateCache(for: t.photo)
+            try? FileManager.default.removeItem(at: fileURL(for: t.photo))
+        }
+        trashItems.removeAll { ids.contains($0.id) }
+        persistTrashIndex()
+        armTrashReaper()
+        return targets.count
+    }
+
+    /// Empties the entire Downloads Recycle Bin immediately.
+    @discardableResult
+    func emptyTrash() -> Int {
+        let count = trashItems.count
+        guard count > 0 else { return 0 }
+        for t in trashItems {
+            invalidateCache(for: t.photo)
+            try? FileManager.default.removeItem(at: fileURL(for: t.photo))
+        }
+        trashItems.removeAll()
+        persistTrashIndex()
+        armTrashReaper()
+        return count
+    }
+
+    /// Permanently removes all expired items in the Downloads Recycle Bin and arms the next wakeup timer.
+    @discardableResult
+    func purgeExpiredTrash() -> Int {
+        let now = Date().timeIntervalSince1970
+        let expired = trashItems.filter { $0.expireAt <= now }
+        if !expired.isEmpty {
+            let expIds = Set(expired.map { $0.id })
+            for t in expired {
+                invalidateCache(for: t.photo)
+                try? FileManager.default.removeItem(at: fileURL(for: t.photo))
+            }
+            trashItems.removeAll { expIds.contains($0.id) }
+            persistTrashIndex()
+        }
+        armTrashReaper()
+        return expired.count
+    }
+
+    private func armTrashReaper() {
+        reaperTask?.cancel()
+        reaperTask = nil
+        guard let earliest = trashItems.map({ $0.expireAt }).min() else { return }
+        let delay = max(0.5, earliest - Date().timeIntervalSince1970)
+        let capped = min(delay, 3600.0)
+        reaperTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(capped * 1_000_000_000))
+            if Task.isCancelled { return }
+            await MainActor.run {
+                self?.purgeExpiredTrash()
+            }
+        }
+    }
+
+    /// Direct permanent deletion from active Downloads (used e.g. when user opts to auto-clean local copies after Immich upload).
     func deletePhotos(ids: Set<String>) {
         guard !ids.isEmpty else { return }
         let toDelete = items.filter { ids.contains($0.id) }
@@ -315,7 +522,8 @@ final class LocalDownloadsManager: ObservableObject {
         guard status == .authorized || status == .limited else {
             throw NSError(domain: "ImmichHubDownloads", code: 10, userInfo: [NSLocalizedDescriptionKey: "未授予系统相册写入权限"])
         }
-        let targets = items.filter { ids.contains($0.id) }.map { fileURL(for: $0) }
+        let allPool = items + trashItems.map { $0.photo }
+        let targets = allPool.filter { ids.contains($0.id) }.map { fileURL(for: $0) }
             .filter { FileManager.default.fileExists(atPath: $0.path) }
         guard !targets.isEmpty else { return 0 }
 
