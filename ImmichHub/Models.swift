@@ -256,10 +256,12 @@ struct OpenListFavoriteTask: Identifiable, Hashable, Codable {
     var statusLabel: String {
         switch status {
         case "pending": return "排队中"
+        case "pending_download": return "待局域网下载"
         case "waiting_pc": return "等待电脑上线"
         case "retry_wait": return "网盘重试中"
         case "uploading": return "上传中"
         case "done": return "已入库并删原图"
+        case "done_downloaded": return "已下载并删原图"
         case "done_readonly": return "已入库(只读盘)"
         case "failed": return "失败"
         default: return status
@@ -311,6 +313,12 @@ struct OpenListEditResponse: Codable {
     var new_id: String?
     var filename: String?
     var item: OpenListItem?
+}
+
+struct HubAlbumSummary: Identifiable, Hashable, Codable {
+    var id: String
+    var albumName: String
+    var assetCount: Int?
 }
 
 struct HubHealthResponse: Codable {

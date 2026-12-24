@@ -866,6 +866,100 @@ final class OpenListAPI: @unchecked Sendable {
         return out.removed ?? 0
     }
 
+    // MARK: - Explicit LAN / VPS Helpers for Deferred VPS-Favorite Auto-Download
+
+    /// Downloads lossless original bytes directly from the LAN OpenListHub server (with ?path= fallback
+    /// in case the LAN node hasn't indexed a newly-edited or newly-added path yet).
+    func downloadOriginalFromLAN(lanBaseURL: String, fileId: String, remotePath: String) async throws -> (Data, String) {
+        let base = HubSettings.normalizeURL(lanBaseURL)
+        guard !base.isEmpty else { throw HubAPIError.invalidURL }
+        var comps = URLComponents(string: base + "/api/openlist/media/\(fileId)")
+        var qItems = [URLQueryItem(name: "mode", value: "original")]
+        if !remotePath.isEmpty {
+            qItems.append(URLQueryItem(name: "path", value: remotePath))
+        }
+        comps?.queryItems = qItems
+        guard let url = comps?.url else { throw HubAPIError.invalidURL }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 180
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+
+        let (data, resp) = try await performDataRequest(req, using: lanSession, priority: URLSessionTask.defaultPriority)
+        guard let http = resp as? HTTPURLResponse else {
+            throw HubAPIError.invalidImage
+        }
+        if http.statusCode == 422 || http.value(forHTTPHeaderField: "X-Image-Corrupt") == "1" {
+            throw HubAPIError.corruptImage(Self.extractDetail(from: data) ?? "网盘文件损坏，无法下载")
+        }
+        guard http.statusCode == 200 else {
+            throw HubAPIError.httpError(http.statusCode, Self.extractDetail(from: data) ?? "下载原图失败 (HTTP \(http.statusCode))")
+        }
+        let mime = http.value(forHTTPHeaderField: "Content-Type") ?? Self.sniffMIME(from: data)
+        if let nonImgReason = HubAPIError.looksLikeNonImage(data, mime: mime) {
+            throw HubAPIError.corruptImage(nonImgReason)
+        }
+        let validImage: Bool = await Task.detached(priority: .utility) {
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+            return CGImageSourceGetCount(src) > 0
+        }.value
+        guard validImage else {
+            throw HubAPIError.corruptImage("图片数据不完整或已损坏")
+        }
+        return (data, mime)
+    }
+
+    /// Removes the cloud file on 123Pan via LAN OpenListHub AFTER the app verified local storage.
+    func removeCloudFileOnLAN(lanBaseURL: String, fileId: String, remotePath: String) async throws -> Bool {
+        let base = HubSettings.normalizeURL(lanBaseURL)
+        guard !base.isEmpty, let url = URL(string: base + "/api/openlist/remove-cloud") else {
+            throw HubAPIError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 90
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "id": fileId,
+            "path": remotePath
+        ])
+        let (data, resp) = try await performDataRequest(req, using: apiSession, priority: URLSessionTask.defaultPriority)
+        struct RemoveResp: Codable { var ok: Bool?; var deleted: Bool?; var readonly: Bool? }
+        let out = try decodeJSON(RemoveResp.self, data: data, response: resp)
+        return out.ok == true
+    }
+
+    /// Best-effort fetch of pending_download tasks from VPS (recovers items if app crashed right after VPS favorite).
+    func fetchPendingDownloadsFromVPS(vpsBaseURL: String, vpsToken: String) async -> [OpenListFavoriteTask] {
+        let base = HubSettings.normalizeURL(vpsBaseURL)
+        guard !base.isEmpty, let url = URL(string: base + "/api/openlist/favorites") else { return [] }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 8
+        let tok = vpsToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-API-Token") }
+        guard let (data, resp) = try? await performDataRequest(req, using: apiSession, priority: URLSessionTask.lowPriority),
+              let parsed = try? decodeJSON(OpenListFavoritesResponse.self, data: data, response: resp) else {
+            return []
+        }
+        return (parsed.items ?? []).filter { $0.status == "pending_download" }
+    }
+
+    /// Best-effort notification to VPS that pending_download items have finished downloading & deleting on LAN.
+    func markDownloadedOnVPS(vpsBaseURL: String, vpsToken: String, ids: [String]) async {
+        let base = HubSettings.normalizeURL(vpsBaseURL)
+        guard !ids.isEmpty, !base.isEmpty, let url = URL(string: base + "/api/openlist/favorites/complete") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let tok = vpsToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-API-Token") }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["ids": ids])
+        _ = try? await performDataRequest(req, using: apiSession, priority: URLSessionTask.lowPriority)
+    }
+
     func rotate(settings: HubSettings, id: String, angle: Int) async throws -> OpenListEditResponse {
         var req = try makeRequest(settings: settings, path: "/api/openlist/rotate", method: "POST", timeout: 120)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

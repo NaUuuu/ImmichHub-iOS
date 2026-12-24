@@ -16,6 +16,7 @@ struct DownloadedPhoto: Identifiable, Hashable, Codable {
     var pixelWidth: Int?
     var pixelHeight: Int?
     var revision: Int
+    var uploadedToImmich: Bool? = nil
 
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
@@ -245,6 +246,38 @@ final class LocalDownloadsManager: ObservableObject {
         }
         items.removeAll { ids.contains($0.id) }
         persistIndex()
+    }
+
+    func containsPhoto(id: String) -> Bool {
+        guard let item = items.first(where: { $0.id == id }) else { return false }
+        return FileManager.default.fileExists(atPath: fileURL(for: item).path)
+    }
+
+    func markUploadedToImmich(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        for i in items.indices {
+            if ids.contains(items[i].id) && items[i].uploadedToImmich != true {
+                items[i].uploadedToImmich = true
+                changed = true
+            }
+        }
+        if changed {
+            persistIndex()
+        }
+    }
+
+    func readPhotoData(for item: DownloadedPhoto) async throws -> (Data, String) {
+        let url = fileURL(for: item)
+        let fallbackMime = item.mime
+        return try await Task.detached(priority: .userInitiated) {
+            let data = try Data(contentsOf: url)
+            guard !data.isEmpty else {
+                throw NSError(domain: "ImmichHubDownloads", code: 11, userInfo: [NSLocalizedDescriptionKey: "本地图片文件为空"])
+            }
+            let mime = Self.resolveMIME(data: data, fallback: fallbackMime)
+            return (data, mime)
+        }.value
     }
 
     // MARK: - Batch Share & Batch Save to iOS Photos

@@ -1047,6 +1047,115 @@ final class HubAPI: @unchecked Sendable {
         return parsed
     }
 
+    // MARK: - Upload Local Downloaded Photo to Immich (HubServer LAN/External + Direct Immich)
+
+    func fetchImmichAlbums(settings: HubSettings) async throws -> [HubAlbumSummary] {
+        let path = (settings.mode == .hubServer) ? "/api/hub/immich-albums" : "/api/albums"
+        var req = try makeRequest(settings: settings, path: path, method: "GET")
+        req.timeoutInterval = 15
+        let (data, resp) = try await activeSession(for: settings).data(for: req)
+        try validateHTTP(resp, data)
+        let decoded = try JSONDecoder().decode([HubAlbumSummary].self, from: data)
+        return decoded.sorted { $0.albumName.localizedStandardCompare($1.albumName) == .orderedAscending }
+    }
+
+    func uploadLocalPhotoToImmich(
+        settings: HubSettings,
+        data: Data,
+        filename: String,
+        mime: String,
+        albumName: String = "",
+        favorite: Bool = false
+    ) async throws -> (assetId: String, duplicate: Bool) {
+        let safeMime = mime.isEmpty ? "image/jpeg" : mime
+        let safeName = filename.replacingOccurrences(of: "\"", with: "_")
+
+        if settings.mode == .hubServer {
+            let boundary = "Boundary-\(UUID().uuidString)"
+            var body = Data()
+            func addField(_ name: String, _ value: String) {
+                body.append("--\(boundary)\r\n".data(using: .utf8)!)
+                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+                body.append("\(value)\r\n".data(using: .utf8)!)
+            }
+            addField("album", albumName.trimmingCharacters(in: .whitespacesAndNewlines))
+            addField("favorite", favorite ? "true" : "false")
+
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"files\"; filename=\"\(safeName)\"\r\n".data(using: .utf8)!)
+            body.append("Content-Type: \(safeMime)\r\n\r\n".data(using: .utf8)!)
+            body.append(data)
+            body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+            var req = try makeRequest(settings: settings, path: "/api/hub/upload", method: "POST")
+            req.timeoutInterval = 180
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+
+            let (respData, resp) = try await activeSession(for: settings).data(for: req)
+            try validateHTTP(resp, respData)
+
+            struct UploadItemRes: Codable {
+                var status: String?
+                var asset_id: String?
+                var error: String?
+            }
+            struct UploadResp: Codable {
+                var ok: Bool?
+                var results: [UploadItemRes]?
+            }
+            let parsed = try JSONDecoder().decode(UploadResp.self, from: respData)
+            guard let first = parsed.results?.first else {
+                throw HubAPIError.httpError(500, "服务端未返回上传结果")
+            }
+            if first.status == "error" {
+                throw HubAPIError.httpError(502, first.error ?? "上传到 Immich 失败")
+            }
+            return (first.asset_id ?? "", first.status == "duplicate")
+        } else {
+            let nowISO = ISO8601DateFormatter().string(from: Date())
+            let boundary = "Boundary-\(UUID().uuidString)"
+            var body = Data()
+            func addField(_ name: String, _ value: String) {
+                body.append("--\(boundary)\r\n".data(using: .utf8)!)
+                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+                body.append("\(value)\r\n".data(using: .utf8)!)
+            }
+            addField("deviceAssetId", "ios-dl-\(UUID().uuidString)")
+            addField("deviceId", "immichhub-ios")
+            addField("fileCreatedAt", nowISO)
+            addField("fileModifiedAt", nowISO)
+            addField("isFavorite", favorite ? "true" : "false")
+
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"assetData\"; filename=\"\(safeName)\"\r\n".data(using: .utf8)!)
+            body.append("Content-Type: \(safeMime)\r\n\r\n".data(using: .utf8)!)
+            body.append(data)
+            body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+            var upReq = try makeRequest(settings: settings, path: "/api/assets", method: "POST")
+            upReq.timeoutInterval = 180
+            upReq.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            upReq.httpBody = body
+
+            let (upData, upResp) = try await activeSession(for: settings).data(for: upReq)
+            try validateHTTP(upResp, upData)
+            let obj = (try? JSONSerialization.jsonObject(with: upData) as? [String: Any]) ?? [:]
+            let assetId = (obj["id"] as? String) ?? ""
+            let isDup = (obj["status"] as? String)?.lowercased() == "duplicate"
+
+            let trimmedAlbum = albumName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedAlbum.isEmpty && !assetId.isEmpty {
+                if let albums = try? await fetchImmichAlbums(settings: settings),
+                   let matched = albums.first(where: { $0.albumName == trimmedAlbum }) {
+                    let addReq = try makeRequest(settings: settings, path: "/api/albums/\(matched.id)/assets", method: "PUT", jsonBody: ["ids": [assetId]])
+                    _ = try? await activeSession(for: settings).data(for: addReq)
+                }
+            }
+            return (assetId, isDup)
+        }
+    }
+
     // MARK: - Helpers
     private func validateHTTP(_ response: URLResponse, _ data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }

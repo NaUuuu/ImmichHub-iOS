@@ -8,6 +8,7 @@ enum MainTab: String {
 struct ContentView: View {
     @EnvironmentObject var settings: HubSettings
     @ObservedObject private var downloads = LocalDownloadsManager.shared
+    @ObservedObject private var vpsDownloads = VPSFavoriteDownloadManager.shared
     @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage("appSpace") private var appSpaceRaw: String = AppSpace.immich.rawValue
@@ -153,7 +154,7 @@ struct ContentView: View {
                 HStack(spacing: 3) {
                     spacePillButton(title: "Immich", icon: "photo.on.rectangle.angled", space: .immich)
                     spacePillButton(title: "网盘", icon: "icloud", space: .openlist)
-                    spacePillButton(title: "下载", icon: "arrow.down.circle", space: .downloads, badge: downloads.items.count)
+                    spacePillButton(title: "下载", icon: vpsDownloads.isDownloading ? "arrow.down.circle.fill" : "arrow.down.circle", space: .downloads, badge: downloads.items.count)
                 }
                 .padding(4)
                 .liquidGlassCapsule()
@@ -181,6 +182,7 @@ struct ContentView: View {
             async let r1: Void = NetworkRouteManager.shared.resolveBestRoute(settings: settings)
             async let r2: Void = NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
             _ = await (r1, r2)
+            VPSFavoriteDownloadManager.shared.triggerIfLANReady(settings: settings, forceResetBackoff: true)
             if appSpace == .immich && !hasLoadedImmichOnce {
                 hasLoadedImmichOnce = true
                 await refreshClassifyStatus(autoReloadOnRemoteChange: false)
@@ -214,6 +216,7 @@ struct ContentView: View {
                     async let r1: Void = NetworkRouteManager.shared.resolveBestRoute(settings: settings)
                     async let r2: Void = NetworkRouteManager.shared.resolveOpenListRoute(settings: settings)
                     _ = await (r1, r2)
+                    VPSFavoriteDownloadManager.shared.triggerIfLANReady(settings: settings, forceResetBackoff: true)
                     if appSpace == .immich && randomAssets.isEmpty {
                         await refreshClassifyStatus(autoReloadOnRemoteChange: false)
                         await syncImmichStreamMode()
@@ -224,6 +227,11 @@ struct ContentView: View {
                     }
                     await refreshTrashCount()
                 }
+            }
+        }
+        .onChange(of: settings.olActiveRoute) { newRoute in
+            if newRoute == .lan {
+                VPSFavoriteDownloadManager.shared.triggerIfLANReady(settings: settings, forceResetBackoff: true)
             }
         }
         .onChange(of: viewerIndex) { newIdx in

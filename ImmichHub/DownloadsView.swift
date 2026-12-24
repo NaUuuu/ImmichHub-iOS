@@ -36,6 +36,7 @@ private struct DownloadedThumbTile: View {
 struct DownloadsSpaceView: View {
     @EnvironmentObject var settings: HubSettings
     @ObservedObject private var downloads = LocalDownloadsManager.shared
+    @ObservedObject private var vpsDownloads = VPSFavoriteDownloadManager.shared
     let onOpenSettings: () -> Void
 
     @State private var selectMode = false
@@ -44,6 +45,9 @@ struct DownloadsSpaceView: View {
     @State private var viewerIndex = 0
     @State private var sharePayload: SharePayload?
     @State private var showDeleteSelectedAlert = false
+    @State private var showVPSQueueSheet = false
+    @State private var uploadBatchItems: [DownloadedPhoto] = []
+    @State private var showUploadSheet = false
     @State private var isBatchWorking = false
     @State private var toastMessage: String?
 
@@ -106,9 +110,25 @@ struct DownloadsSpaceView: View {
                 currentIndex: $viewerIndex,
                 onClose: { viewerOpen = false }
             )
+            .environmentObject(settings)
         }
         .sheet(item: $sharePayload) { payload in
             ActivityView(activityItems: payload.fileURLs)
+        }
+        .sheet(isPresented: $showVPSQueueSheet) {
+            VPSPendingDownloadsSheet()
+                .environmentObject(settings)
+        }
+        .sheet(isPresented: $showUploadSheet) {
+            DownloadsUploadToImmichSheet(
+                items: uploadBatchItems,
+                downloads: downloads
+            ) { summary in
+                selectedIds.removeAll()
+                if downloads.items.isEmpty { selectMode = false }
+                showToast(summary)
+            }
+            .environmentObject(settings)
         }
         .alert("删除所选本地图片？", isPresented: $showDeleteSelectedAlert) {
             Button("取消", role: .cancel) {}
@@ -194,82 +214,195 @@ struct DownloadsSpaceView: View {
         }
     }
 
+    // MARK: - Pending VPS Downloads Banner
+
+    @ViewBuilder
+    private var vpsPendingBanner: some View {
+        if !vpsDownloads.items.isEmpty {
+            Button {
+                Haptics.light()
+                showVPSQueueSheet = true
+            } label: {
+                HStack(spacing: 10) {
+                    if vpsDownloads.isDownloading {
+                        ProgressView()
+                            .tint(Color(red: 0.35, green: 0.78, blue: 1.0))
+                            .scaleEffect(0.85)
+                    } else if settings.olActiveRoute == .lan && (vpsDownloads.failedCount > 0 || vpsDownloads.retryWaitCount > 0) {
+                        Image(systemName: "exclamationmark.arrow.triangle.2.circlepath")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.orange)
+                    } else if settings.olActiveRoute == .lan {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
+                    } else {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(Color(red: 1.0, green: 0.80, blue: 0.30))
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(vpsBannerTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Text(vpsBannerSubtitle)
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.68))
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if settings.olActiveRoute == .lan && !vpsDownloads.isDownloading && (vpsDownloads.failedCount > 0 || vpsDownloads.retryWaitCount > 0) {
+                        Text("重试")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.45), in: Capsule())
+                    } else {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.5))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(vpsDownloads.isDownloading ? Color.blue.opacity(0.22) : Color.white.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(.white.opacity(0.14), lineWidth: 0.8)
+                        )
+                )
+            }
+            .buttonStyle(LiquidPressButtonStyle(scale: 0.98))
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private var vpsBannerTitle: String {
+        if vpsDownloads.isDownloading {
+            return "正在从局域网下载 VPS 收藏 · 剩余 \(vpsDownloads.activeCount) 张"
+        }
+        if settings.olActiveRoute == .lan {
+            if vpsDownloads.failedCount > 0 || vpsDownloads.retryWaitCount > 0 {
+                return "\(vpsDownloads.totalPendingCount) 张 VPS 收藏待处理（点击查看或重试）"
+            }
+            return "准备从局域网下载 \(vpsDownloads.activeCount) 张 VPS 收藏"
+        }
+        return "\(vpsDownloads.activeCount) 张 VPS 收藏等待切回局域网自动下载"
+    }
+
+    private var vpsBannerSubtitle: String {
+        if vpsDownloads.isDownloading {
+            return "下载验证完成后将自动删除网盘原图，可随时上传到 Immich"
+        }
+        if settings.olActiveRoute == .lan {
+            return "网络波动或退出 App 均会在合适时机自动续传与重试"
+        }
+        return "当前未在局域网网盘模式，切回局域网后自动下载并删原图"
+    }
+
     // MARK: - Grid
 
     private var gridContent: some View {
         ScrollView {
-            if downloads.items.isEmpty {
-                VStack(spacing: 14) {
-                    Image(systemName: "arrow.down.doc")
-                        .font(.system(size: 44, weight: .light))
-                        .foregroundColor(.white.opacity(0.35))
-                    Text("暂无已下载的图片")
-                        .font(.headline)
-                        .foregroundColor(.white.opacity(0.72))
-                    Text("在 Immich、网盘筛选或 AI 去背中点击「下载」，图片会保存在此处，完全离线可用，支持旋转、裁剪、文字识别及批量分享删除")
-                        .font(.caption)
-                        .foregroundColor(.white.opacity(0.45))
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(3)
-                }
-                .padding(.top, 165)
-                .padding(.horizontal, 34)
-            } else {
-                LazyVGrid(columns: gridColumns, spacing: 8) {
-                    ForEach(Array(downloads.items.enumerated()), id: \.element.id) { idx, item in
-                        let selected = selectedIds.contains(item.id)
-                        Color.clear
-                            .aspectRatio(1, contentMode: .fit)
-                            .overlay(
-                                DownloadedThumbTile(item: item, downloads: downloads)
-                                    .allowsHitTesting(false)
-                            )
-                            .overlay(alignment: .bottomLeading) {
-                                Text(item.source)
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundColor(.white.opacity(0.92))
-                                    .padding(.horizontal, 6.5)
-                                    .padding(.vertical, 2.5)
-                                    .background(Color.black.opacity(0.58), in: Capsule())
-                                    .padding(6)
-                            }
-                            .overlay(alignment: .topTrailing) {
-                                if selectMode {
-                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 22))
-                                        .foregroundStyle(selected ? .white : .white.opacity(0.75), selected ? Color.blue : Color.black.opacity(0.45))
-                                        .padding(7)
-                                }
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(selected ? Color.blue : .white.opacity(0.08), lineWidth: selected ? 2.5 : 0.7)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .onTapGesture {
-                                Haptics.light()
-                                if selectMode {
-                                    if selected { selectedIds.remove(item.id) }
-                                    else { selectedIds.insert(item.id) }
-                                } else {
-                                    viewerIndex = idx
-                                    viewerOpen = true
-                                }
-                            }
-                            .onLongPressGesture(minimumDuration: 0.35) {
-                                Haptics.medium()
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
-                                    selectMode = true
-                                    selectedIds.insert(item.id)
-                                }
-                            }
+            VStack(spacing: 0) {
+                vpsPendingBanner
+
+                if downloads.items.isEmpty {
+                    VStack(spacing: 14) {
+                        Image(systemName: "arrow.down.doc")
+                            .font(.system(size: 44, weight: .light))
+                            .foregroundColor(.white.opacity(0.35))
+                        Text("暂无已下载的图片")
+                            .font(.headline)
+                            .foregroundColor(.white.opacity(0.72))
+                        Text("在 Immich、网盘筛选或 AI 去背中点击「下载」，或在 VPS 模式下点击「收藏」并切回局域网，图片会保存在此处，支持离线编辑、批量分享删除及上传到 Immich")
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.45))
+                            .multilineTextAlignment(.center)
+                            .lineSpacing(3)
                     }
+                    .padding(.top, vpsDownloads.items.isEmpty ? 100 : 48)
+                    .padding(.horizontal, 34)
+                } else {
+                    LazyVGrid(columns: gridColumns, spacing: 8) {
+                        ForEach(Array(downloads.items.enumerated()), id: \.element.id) { idx, item in
+                            let selected = selectedIds.contains(item.id)
+                            Color.clear
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay(
+                                    DownloadedThumbTile(item: item, downloads: downloads)
+                                        .allowsHitTesting(false)
+                                )
+                                .overlay(alignment: .bottomLeading) {
+                                    Text(item.source)
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundColor(.white.opacity(0.92))
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 2.5)
+                                        .background(Color.black.opacity(0.58), in: Capsule())
+                                        .padding(6)
+                                }
+                                .overlay(alignment: .topLeading) {
+                                    if item.uploadedToImmich == true {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "checkmark.icloud.fill")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                            Text("已入库")
+                                                .font(.system(size: 9, weight: .bold))
+                                        }
+                                        .foregroundColor(Color(red: 0.30, green: 0.90, blue: 0.45))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2.5)
+                                        .background(Color.black.opacity(0.62), in: Capsule())
+                                        .padding(6)
+                                    }
+                                }
+                                .overlay(alignment: .topTrailing) {
+                                    if selectMode {
+                                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 22))
+                                            .foregroundStyle(selected ? .white : .white.opacity(0.75), selected ? Color.blue : Color.black.opacity(0.45))
+                                            .padding(7)
+                                    }
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(selected ? Color.blue : .white.opacity(0.08), lineWidth: selected ? 2.5 : 0.7)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .onTapGesture {
+                                    Haptics.light()
+                                    if selectMode {
+                                        if selected { selectedIds.remove(item.id) }
+                                        else { selectedIds.insert(item.id) }
+                                    } else {
+                                        viewerIndex = idx
+                                        viewerOpen = true
+                                    }
+                                }
+                                .onLongPressGesture(minimumDuration: 0.35) {
+                                    Haptics.medium()
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                                        selectMode = true
+                                        selectedIds.insert(item.id)
+                                    }
+                                }
+                        }
+                    }
+                    .padding(.horizontal, 10)
                 }
-                .padding(.horizontal, 10)
-                .padding(.top, 64)
-                .padding(.bottom, selectMode ? 148 : 96)
             }
+            .padding(.top, 64)
+            .padding(.bottom, selectMode ? 148 : 96)
         }
     }
 
@@ -285,14 +418,40 @@ struct DownloadsSpaceView: View {
                     selectedIds = Set(downloads.items.map { $0.id })
                 }
             } label: {
-                Text(selectedIds.count == downloads.items.count ? "全不选" : "全选")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 12)
-                    .frame(height: 46)
-                    .contentShape(Capsule())
+                VStack(spacing: 2) {
+                    Image(systemName: selectedIds.count == downloads.items.count ? "checkmark.circle.fill" : "circle.grid.2x2")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(selectedIds.count == downloads.items.count ? "全不选" : "全选")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .frame(minWidth: 50, minHeight: 48)
+                .contentShape(Capsule())
             }
             .buttonStyle(LiquidPressButtonStyle())
+
+            GlassDivider()
+
+            Button {
+                guard !selectedIds.isEmpty else { return }
+                Haptics.light()
+                let chosen = downloads.items.filter { selectedIds.contains($0.id) }
+                guard !chosen.isEmpty else { return }
+                uploadBatchItems = chosen
+                showUploadSheet = true
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "icloud.and.arrow.up")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("传Immich")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(Color(red: 0.38, green: 0.85, blue: 0.98))
+                .frame(minWidth: 62, minHeight: 48)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(selectedIds.isEmpty || isBatchWorking)
 
             GlassDivider()
 
@@ -306,12 +465,15 @@ struct DownloadsSpaceView: View {
                     sharePayload = SharePayload(fileURLs: urls)
                 }
             } label: {
-                Label("分享\(selectedIds.isEmpty ? "" : " (\(selectedIds.count))")", systemImage: "square.and.arrow.up")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
-                    .padding(.horizontal, 11)
-                    .frame(height: 46)
-                    .contentShape(Capsule())
+                VStack(spacing: 2) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("分享")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
+                .frame(minWidth: 52, minHeight: 48)
+                .contentShape(Capsule())
             }
             .buttonStyle(LiquidPressButtonStyle())
             .disabled(selectedIds.isEmpty || isBatchWorking)
@@ -339,12 +501,15 @@ struct DownloadsSpaceView: View {
                     }
                 }
             } label: {
-                Label("存相册", systemImage: "photo.badge.arrow.down")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
-                    .padding(.horizontal, 11)
-                    .frame(height: 46)
-                    .contentShape(Capsule())
+                VStack(spacing: 2) {
+                    Image(systemName: "photo.badge.arrow.down")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("存相册")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(Color(red: 0.19, green: 0.82, blue: 0.35))
+                .frame(minWidth: 54, minHeight: 48)
+                .contentShape(Capsule())
             }
             .buttonStyle(LiquidPressButtonStyle())
             .disabled(selectedIds.isEmpty || isBatchWorking)
@@ -356,18 +521,21 @@ struct DownloadsSpaceView: View {
                 Haptics.medium()
                 showDeleteSelectedAlert = true
             } label: {
-                Label("删除", systemImage: "trash.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
-                    .padding(.horizontal, 11)
-                    .frame(height: 46)
-                    .contentShape(Capsule())
+                VStack(spacing: 2) {
+                    Image(systemName: "trash.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("删除")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
+                .frame(minWidth: 50, minHeight: 48)
+                .contentShape(Capsule())
             }
             .buttonStyle(LiquidPressButtonStyle())
             .disabled(selectedIds.isEmpty || isBatchWorking)
         }
-        .padding(.horizontal, 4)
-        .frame(height: 54)
+        .padding(.horizontal, 6)
+        .frame(height: 58)
         .liquidGlassCapsule()
     }
 
@@ -391,6 +559,7 @@ private struct LocalEditorSession: Identifiable {
 }
 
 struct DownloadedPhotoViewerView: View {
+    @EnvironmentObject var settings: HubSettings
     @ObservedObject var downloads: LocalDownloadsManager
     @Binding var currentIndex: Int
     let onClose: () -> Void
@@ -408,6 +577,7 @@ struct DownloadedPhotoViewerView: View {
 
     @State private var sharePayload: SharePayload?
     @State private var editorSession: LocalEditorSession?
+    @State private var showUploadSheet = false
     @State private var showDeleteAlert = false
 
     private var currentItem: DownloadedPhoto? {
@@ -546,6 +716,22 @@ struct DownloadedPhotoViewerView: View {
                 await applyEdited(sourceItem: session.item, data: data, saveAsNew: saveAsNew, isPNG: isPNG)
             }
         }
+        .sheet(isPresented: $showUploadSheet) {
+            if let cur = currentItem {
+                DownloadsUploadToImmichSheet(
+                    items: [cur],
+                    downloads: downloads
+                ) { summary in
+                    if downloads.items.isEmpty {
+                        onClose()
+                    } else if currentIndex >= downloads.items.count {
+                        currentIndex = downloads.items.count - 1
+                    }
+                    showToast(summary)
+                }
+                .environmentObject(settings)
+            }
+        }
         .alert("删除此本地图片？", isPresented: $showDeleteAlert) {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {
@@ -584,12 +770,12 @@ struct DownloadedPhotoViewerView: View {
                     .foregroundColor(.white.opacity(0.78))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text("离线")
+                Text(currentItem?.uploadedToImmich == true ? "已入库" : "离线")
                     .font(.system(size: 10.5, weight: .bold))
-                    .foregroundColor(Color(red: 0.35, green: 0.78, blue: 1.0))
+                    .foregroundColor(currentItem?.uploadedToImmich == true ? Color(red: 0.30, green: 0.90, blue: 0.45) : Color(red: 0.35, green: 0.78, blue: 1.0))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.blue.opacity(0.24), in: Capsule())
+                    .background((currentItem?.uploadedToImmich == true ? Color.green : Color.blue).opacity(0.24), in: Capsule())
                     .fixedSize()
             }
             .padding(.horizontal, 13)
@@ -627,6 +813,13 @@ struct DownloadedPhotoViewerView: View {
             .buttonStyle(LiquidPressButtonStyle())
 
             Menu {
+                Button {
+                    Haptics.light()
+                    showUploadSheet = true
+                } label: {
+                    Label("上传到 Immich", systemImage: "icloud.and.arrow.up")
+                }
+
                 Button {
                     Task { await openEditor() }
                 } label: {
@@ -682,22 +875,22 @@ struct DownloadedPhotoViewerView: View {
         }
     }
 
-    // MARK: - Bottom Dock (100% On-Device Editing Only: Delete | Rotate L/R | Crop)
+    // MARK: - Bottom Dock (Delete | Rotate L/R | Crop | Upload to Immich)
 
     private var bottomDock: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             Button {
                 Haptics.medium()
                 showDeleteAlert = true
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "trash.fill")
-                        .font(.system(size: 16.5, weight: .semibold))
+                        .font(.system(size: 15.5, weight: .semibold))
                     Text("删除")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                 }
                 .foregroundColor(Color(red: 1.0, green: 0.27, blue: 0.23))
-                .frame(minWidth: 96, minHeight: 52)
+                .frame(minWidth: 74, minHeight: 50)
                 .background(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.15), in: Capsule())
                 .contentShape(Capsule())
             }
@@ -709,9 +902,9 @@ struct DownloadedPhotoViewerView: View {
                 Task { await rotateCurrent(degrees: -90) }
             } label: {
                 Image(systemName: "rotate.left")
-                    .font(.system(size: 17.5, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(.white)
-                    .frame(width: 48, height: 52)
+                    .frame(width: 42, height: 50)
                     .contentShape(Rectangle())
             }
             .buttonStyle(LiquidPressButtonStyle())
@@ -721,9 +914,9 @@ struct DownloadedPhotoViewerView: View {
                 Task { await rotateCurrent(degrees: 90) }
             } label: {
                 Image(systemName: "rotate.right")
-                    .font(.system(size: 17.5, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(.white)
-                    .frame(width: 48, height: 52)
+                    .frame(width: 42, height: 50)
                     .contentShape(Rectangle())
             }
             .buttonStyle(LiquidPressButtonStyle())
@@ -735,21 +928,41 @@ struct DownloadedPhotoViewerView: View {
                 Haptics.light()
                 Task { await openEditor() }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "crop")
-                        .font(.system(size: 16, weight: .semibold))
-                    Text("裁剪")
                         .font(.system(size: 15, weight: .semibold))
+                    Text("裁剪")
+                        .font(.system(size: 14, weight: .semibold))
                 }
                 .foregroundColor(.white)
-                .frame(minWidth: 92, minHeight: 52)
+                .frame(minWidth: 70, minHeight: 50)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
+            .disabled(isBusy)
+
+            GlassDivider()
+
+            Button {
+                Haptics.light()
+                showUploadSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "icloud.and.arrow.up")
+                        .font(.system(size: 15.5, weight: .semibold))
+                    Text("入库")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundColor(Color(red: 0.35, green: 0.85, blue: 1.0))
+                .frame(minWidth: 74, minHeight: 50)
+                .background(Color.blue.opacity(0.18), in: Capsule())
                 .contentShape(Capsule())
             }
             .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
             .disabled(isBusy)
         }
         .padding(.horizontal, 6)
-        .frame(height: 62)
+        .frame(height: 60)
         .liquidGlassCapsule()
     }
 
@@ -862,6 +1075,372 @@ struct DownloadedPhotoViewerView: View {
             await MainActor.run {
                 if toastText == text { withAnimation { toastText = nil } }
             }
+        }
+    }
+}
+
+// MARK: - Upload Downloaded Photo(s) to Immich Sheet
+
+struct DownloadsUploadToImmichSheet: View {
+    let items: [DownloadedPhoto]
+    @ObservedObject var downloads: LocalDownloadsManager
+    let onFinished: (String) -> Void
+
+    @EnvironmentObject var settings: HubSettings
+    @Environment(\.dismiss) private var dismiss
+
+    @AppStorage("dlDeleteAfterImmichUpload") private var deleteAfterUpload = false
+    @State private var selectedAlbumName = "" // "" = direct to Immich library (no album)
+    @State private var markFavorite = false
+    @State private var albums: [HubAlbumSummary] = []
+    @State private var loadingAlbums = false
+    @State private var albumSearch = ""
+
+    @State private var isUploading = false
+    @State private var uploadedCount = 0
+    @State private var currentFileName = ""
+    @State private var errorNotice: String?
+
+    private var totalBytesFormatted: String {
+        let sum = items.reduce(Int64(0)) { $0 + $1.fileSize }
+        return ByteCountFormatter.string(fromByteCount: sum, countStyle: .file)
+    }
+
+    private var filteredAlbums: [HubAlbumSummary] {
+        let q = albumSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return albums }
+        return albums.filter { $0.albumName.lowercased().contains(q) }
+    }
+
+    private var routeLabel: String {
+        if settings.mode == .directImmich {
+            return settings.directImmichURL.isEmpty ? "未配置直连" : "直连 Immich"
+        }
+        return settings.activeRoute.label
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("准备上传 \(items.count) 张图片到 Immich")
+                                .font(.headline)
+                            Text("总大小 \(totalBytesFormatted) · 当前通道：\(routeLabel)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if settings.activeRoute == .offline && settings.mode == .hubServer {
+                            Button("重连") {
+                                Task {
+                                    await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
+                                    await loadAlbums()
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                    }
+
+                    if isUploading {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: Double(uploadedCount), total: Double(max(1, items.count)))
+                                .tint(Color(red: 0.35, green: 0.78, blue: 1.0))
+                            Text("正在上传 \(uploadedCount + 1) / \(items.count)：\(currentFileName)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    if let err = errorNotice {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+                }
+
+                Section("上传选项") {
+                    Toggle("上传时加为喜爱", isOn: $markFavorite)
+                        .disabled(isUploading)
+                    Toggle("上传成功后自动删除本地下载副本", isOn: $deleteAfterUpload)
+                        .disabled(isUploading)
+                }
+
+                Section("目标相册（默认仅入库，不加入相册）") {
+                    Button {
+                        selectedAlbumName = ""
+                    } label: {
+                        HStack {
+                            Label("仅入库 Immich（不加入相册）", systemImage: "tray.and.arrow.down")
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if selectedAlbumName.isEmpty {
+                                Image(systemName: "checkmark")
+                                    .foregroundColor(.blue)
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                    }
+                    .disabled(isUploading)
+
+                    if loadingAlbums {
+                        HStack(spacing: 8) {
+                            ProgressView().scaleEffect(0.8)
+                            Text("正在读取 Immich 相册列表…")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    } else if !albums.isEmpty {
+                        if albums.count > 6 {
+                            TextField("搜索相册名称…", text: $albumSearch)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .disabled(isUploading)
+                        }
+                        ForEach(filteredAlbums) { alb in
+                            Button {
+                                selectedAlbumName = alb.albumName
+                            } label: {
+                                HStack {
+                                    Text(alb.albumName)
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    if let c = alb.assetCount {
+                                        Text("(\(c))")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    if selectedAlbumName == alb.albumName {
+                                        Image(systemName: "checkmark")
+                                            .foregroundColor(.blue)
+                                            .fontWeight(.semibold)
+                                    }
+                                }
+                            }
+                            .disabled(isUploading)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("上传到 Immich")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(isUploading)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isUploading ? "上传中…" : "开始上传") {
+                        Task { await runUpload() }
+                    }
+                    .fontWeight(.bold)
+                    .disabled(isUploading || items.isEmpty)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task {
+            if settings.mode == .hubServer && settings.normalizedBaseURL.isEmpty {
+                await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
+            }
+            await loadAlbums()
+        }
+    }
+
+    private func loadAlbums() async {
+        guard !settings.normalizedBaseURL.isEmpty else { return }
+        await MainActor.run { loadingAlbums = true }
+        if let list = try? await HubAPI.shared.fetchImmichAlbums(settings: settings) {
+            await MainActor.run {
+                albums = list
+                loadingAlbums = false
+            }
+        } else {
+            await MainActor.run { loadingAlbums = false }
+        }
+    }
+
+    private func runUpload() async {
+        guard !isUploading else { return }
+        await MainActor.run {
+            isUploading = true
+            uploadedCount = 0
+            errorNotice = nil
+        }
+
+        if settings.mode == .hubServer && (settings.normalizedBaseURL.isEmpty || settings.activeRoute == .offline) {
+            await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
+        }
+        guard !settings.normalizedBaseURL.isEmpty else {
+            await MainActor.run {
+                isUploading = false
+                errorNotice = "当前未连接到 ImmichHub 服务端（局域网或外网地址不可用）"
+            }
+            return
+        }
+
+        var succeededIds = Set<String>()
+        var dupCount = 0
+        var failCount = 0
+        var firstErr = ""
+
+        for item in items {
+            await MainActor.run { currentFileName = item.displayName }
+            do {
+                let (data, mime) = try await downloads.readPhotoData(for: item)
+                let (_, isDup) = try await HubAPI.shared.uploadLocalPhotoToImmich(
+                    settings: settings,
+                    data: data,
+                    filename: item.displayName,
+                    mime: mime,
+                    albumName: selectedAlbumName,
+                    favorite: markFavorite
+                )
+                succeededIds.insert(item.id)
+                if isDup { dupCount += 1 }
+            } catch {
+                failCount += 1
+                if firstErr.isEmpty { firstErr = error.localizedDescription }
+            }
+            await MainActor.run { uploadedCount += 1 }
+        }
+
+        await MainActor.run {
+            isUploading = false
+            if !succeededIds.isEmpty {
+                if deleteAfterUpload {
+                    downloads.deletePhotos(ids: succeededIds)
+                } else {
+                    downloads.markUploadedToImmich(ids: succeededIds)
+                }
+            }
+            if failCount == 0 {
+                Haptics.success()
+                let targetText = selectedAlbumName.isEmpty ? "Immich" : "相册「\(selectedAlbumName)」"
+                let dupNote = dupCount > 0 ? "（含 \(dupCount) 张已存在）" : ""
+                let delNote = deleteAfterUpload ? "，已清理本地副本" : ""
+                onFinished("已上传 \(succeededIds.count) 张到 \(targetText)\(dupNote)\(delNote)")
+                dismiss()
+            } else if !succeededIds.isEmpty {
+                Haptics.warning()
+                errorNotice = "成功 \(succeededIds.count) 张，失败 \(failCount) 张：\(firstErr)"
+            } else {
+                Haptics.warning()
+                errorNotice = "上传失败：\(firstErr)"
+            }
+        }
+    }
+}
+
+// MARK: - Pending VPS Favorite Downloads Queue Sheet
+
+struct VPSPendingDownloadsSheet: View {
+    @EnvironmentObject var settings: HubSettings
+    @ObservedObject private var vpsDownloads = VPSFavoriteDownloadManager.shared
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(settings.olActiveRoute == .lan ? "已连接局域网，自动下载并删网盘原图" : "当前未在局域网网盘模式")
+                                .font(.subheadline.weight(.semibold))
+                            Text(settings.olActiveRoute == .lan
+                                 ? "下载到本地并校验完整后才会删除网盘原图；若中断或失败会自动续传重试。"
+                                 : "切换为局域网模式后将自动开始下载，无需手动操作。")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                if vpsDownloads.items.isEmpty {
+                    Section {
+                        VStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle")
+                                .font(.system(size: 36, weight: .light))
+                                .foregroundColor(.green)
+                            Text("全部 VPS 收藏已下载完成")
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                    }
+                } else {
+                    Section("待下载队列 (\(vpsDownloads.items.count))") {
+                        ForEach(vpsDownloads.items) { item in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(item.displayName)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(item.status.label)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(statusColor(item.status))
+                                }
+                                if let err = item.lastError, !err.isEmpty {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                        .lineLimit(2)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    vpsDownloads.removeItem(id: item.id)
+                                } label: {
+                                    Label("移除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("VPS 收藏自动下载")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .confirmationAction) {
+                    if vpsDownloads.failedCount > 0 {
+                        Button("清除失败") {
+                            vpsDownloads.clearFailed()
+                        }
+                    }
+                    if settings.olActiveRoute == .lan && !vpsDownloads.items.isEmpty {
+                        Button("立即下载") {
+                            vpsDownloads.retryAllNow(settings: settings)
+                        }
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            if settings.olActiveRoute == .lan {
+                vpsDownloads.triggerIfLANReady(settings: settings, forceResetBackoff: false)
+            }
+        }
+    }
+
+    private func statusColor(_ status: PendingVPSDownloadStatus) -> Color {
+        switch status {
+        case .queued: return .cyan
+        case .downloading: return .blue
+        case .pendingDelete: return .green
+        case .retryWait: return .orange
+        case .failed: return .red
         }
     }
 }

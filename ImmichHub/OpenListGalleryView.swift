@@ -122,6 +122,7 @@ private struct OpenListRouteState {
 
 struct OpenListSpaceView: View {
     @EnvironmentObject var settings: HubSettings
+    @ObservedObject private var vpsDownloads = VPSFavoriteDownloadManager.shared
     let onOpenSettings: () -> Void
 
     @State private var subTab: OpenListSubTab = .random
@@ -271,7 +272,7 @@ struct OpenListSpaceView: View {
                 currentIndex: $viewerIndex,
                 isTrashMode: viewerIsTrash,
                 trashCount: trashTotal,
-                pendingFavorites: pendingFavs,
+                pendingFavorites: settings.isOpenListVPS ? max(pendingFavs, vpsDownloads.activeCount) : pendingFavs,
                 onClose: {
                     viewerOpen = false
                     Task {
@@ -424,7 +425,12 @@ struct OpenListSpaceView: View {
                     Haptics.light()
                     showFavoritesSheet = true
                 } label: {
-                    Label(pendingFavs > 0 ? "收藏上传队列 (\(pendingFavs) 待传)" : "查看收藏上传队列", systemImage: "star.circle")
+                    let displayPending = settings.isOpenListVPS ? max(pendingFavs, vpsDownloads.activeCount) : pendingFavs
+                    if settings.isOpenListVPS {
+                        Label(displayPending > 0 ? "待局域网下载队列 (\(displayPending))" : "查看待下载队列", systemImage: "arrow.down.circle")
+                    } else {
+                        Label(displayPending > 0 ? "收藏上传队列 (\(displayPending) 待传)" : "查看收藏上传队列", systemImage: "star.circle")
+                    }
                 }
                 Divider()
                 Menu("回收站自动彻底删除时间") {
@@ -910,6 +916,9 @@ struct OpenListSpaceView: View {
             await refreshHealth()
             return
         }
+        if newKey == "lan" {
+            VPSFavoriteDownloadManager.shared.triggerIfLANReady(settings: settings, forceResetBackoff: true)
+        }
 
         let switched = (newKey != activeBucketKey)
         if switched {
@@ -1135,19 +1144,41 @@ struct OpenListSpaceView: View {
     }
 
     private func favoriteRandomItem(_ item: OpenListItem) {
+        let isVPS = settings.isOpenListVPS
         randomItems.removeAll { $0.id == item.id }
         if viewerOpen && !viewerIsTrash {
             if randomItems.isEmpty { viewerOpen = false }
             else if viewerIndex >= randomItems.count { viewerIndex = randomItems.count - 1 }
         }
+        saveCurrentBucketState()
         scheduleRollingRefill()
+
+        if isVPS {
+            // VPS mode: DO NOT upload directly to Immich! Persist to local LAN auto-download queue immediately,
+            // and mark pending_download on VPS so it never appears again in VPS random browsing.
+            VPSFavoriteDownloadManager.shared.enqueue(item: item)
+            Haptics.success()
+            showToast("已收藏：切回局域网后自动下载并删原图")
+            Task {
+                do {
+                    let pend = try await OpenListAPI.shared.favorite(settings: settings, id: item.id)
+                    await MainActor.run {
+                        pendingFavs = max(pend, vpsDownloads.activeCount)
+                    }
+                } catch {
+                    // Already persisted locally in VPSFavoriteDownloadManager so LAN auto-download will still run!
+                }
+            }
+            return
+        }
+
         Task {
             do {
                 let pend = try await OpenListAPI.shared.favorite(settings: settings, id: item.id)
                 await MainActor.run {
                     pendingFavs = pend
                     Haptics.success()
-                    showToast(settings.isOpenListVPS ? "已收藏：后台传回 Immich 并删原图" : "已收藏：正上传本地 Immich 并删原图")
+                    showToast("已收藏：正上传本地 Immich 并删原图")
                 }
             } catch {
                 await MainActor.run { showToast("收藏失败: \(error.localizedDescription)") }
@@ -1707,7 +1738,11 @@ struct OpenListViewerView: View {
                         Haptics.light()
                         onOpenFavorites()
                     } label: {
-                        Label(pendingFavorites > 0 ? "收藏队列 (\(pendingFavorites) 待传)" : "查看收藏队列", systemImage: "star.circle")
+                        if settings.isOpenListVPS {
+                            Label(pendingFavorites > 0 ? "待局域网下载 (\(pendingFavorites))" : "查看待下载队列", systemImage: "arrow.down.circle")
+                        } else {
+                            Label(pendingFavorites > 0 ? "收藏队列 (\(pendingFavorites) 待传)" : "查看收藏队列", systemImage: "star.circle")
+                        }
                     }
 
                     Button {
@@ -2679,6 +2714,7 @@ struct OpenListFolderPickerSheet: View {
 struct OpenListFavoritesSheet: View {
     let onChanged: () -> Void
     @EnvironmentObject var settings: HubSettings
+    @ObservedObject private var vpsDownloads = VPSFavoriteDownloadManager.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var items: [OpenListFavoriteTask] = []
@@ -2688,8 +2724,103 @@ struct OpenListFavoritesSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                if loading {
+                if loading && (!settings.isOpenListVPS || vpsDownloads.items.isEmpty) {
                     ProgressView("加载收藏队列…")
+                } else if settings.isOpenListVPS {
+                    List {
+                        Section {
+                            Text("VPS 模式下点击「收藏」不再直接上传到 Immich，而是自动加入待下载队列；切回局域网模式后会自动下载到「下载」页面并删除网盘原图。")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+
+                        if !vpsDownloads.items.isEmpty {
+                            Section("待局域网下载 (\(vpsDownloads.items.count))") {
+                                ForEach(vpsDownloads.items) { item in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(item.displayName)
+                                                .font(.subheadline.weight(.semibold))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(item.status.label)
+                                                .font(.caption.weight(.bold))
+                                                .foregroundColor(vpsStatusColor(item.status))
+                                        }
+                                        if let err = item.lastError, !err.isEmpty {
+                                            Text(err)
+                                                .font(.caption2)
+                                                .foregroundColor(.orange)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                        Button(role: .destructive) {
+                                            vpsDownloads.removeItem(id: item.id)
+                                            Task {
+                                                _ = try? await OpenListAPI.shared.clearFavorites(settings: settings, id: item.id)
+                                                await load()
+                                                onChanged()
+                                            }
+                                        } label: {
+                                            Label("移除", systemImage: "trash")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let historyItems = items.filter { t in !vpsDownloads.items.contains(where: { $0.id == t.id }) }
+                        if !historyItems.isEmpty {
+                            Section("服务端记录") {
+                                ForEach(historyItems) { task in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(task.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(task.statusLabel)
+                                                .font(.caption.weight(.bold))
+                                                .foregroundColor(statusColor(task.status))
+                                        }
+                                        if let err = task.last_err, !err.isEmpty {
+                                            Text(err)
+                                                .font(.caption2)
+                                                .foregroundColor(.orange)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                        Button(role: .destructive) {
+                                            Task {
+                                                _ = try? await OpenListAPI.shared.clearFavorites(settings: settings, id: task.id)
+                                                await load()
+                                                onChanged()
+                                            }
+                                        } label: {
+                                            Label("删除", systemImage: "trash")
+                                        }
+                                    }
+                                }
+                            }
+                        } else if vpsDownloads.items.isEmpty {
+                            Section {
+                                VStack(spacing: 10) {
+                                    Image(systemName: "arrow.down.circle")
+                                        .font(.system(size: 36, weight: .light))
+                                        .foregroundColor(.secondary)
+                                    Text("暂无待局域网下载的图片")
+                                        .foregroundColor(.secondary)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 28)
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
                 } else if items.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "star.circle")
@@ -2737,14 +2868,16 @@ struct OpenListFavoritesSheet: View {
                     .listStyle(.plain)
                 }
             }
-            .navigationTitle(pending > 0 ? "收藏队列 (\(pending) 待传)" : "收藏传输记录")
+            .navigationTitle(settings.isOpenListVPS
+                             ? (vpsDownloads.activeCount > 0 ? "待局域网下载 (\(vpsDownloads.activeCount))" : "VPS 收藏下载队列")
+                             : (pending > 0 ? "收藏队列 (\(pending) 待传)" : "收藏传输记录"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .confirmationAction) {
-                    if items.contains(where: { $0.status == "done" || $0.status == "done_readonly" || $0.status == "failed" }) {
+                    if items.contains(where: { $0.status == "done" || $0.status == "done_readonly" || $0.status == "done_downloaded" || $0.status == "failed" }) {
                         Button("清空记录") {
                             Task {
                                 _ = try? await OpenListAPI.shared.clearFavorites(settings: settings)
@@ -2753,12 +2886,14 @@ struct OpenListFavoritesSheet: View {
                             }
                         }
                     }
-                    Button("立即重试") {
-                        Task {
-                            try? await OpenListAPI.shared.retryFavorites(settings: settings)
-                            try? await Task.sleep(nanoseconds: 500_000_000)
-                            await load()
-                            onChanged()
+                    if !settings.isOpenListVPS {
+                        Button("立即重试") {
+                            Task {
+                                try? await OpenListAPI.shared.retryFavorites(settings: settings)
+                                try? await Task.sleep(nanoseconds: 500_000_000)
+                                await load()
+                                onChanged()
+                            }
                         }
                     }
                 }
@@ -2768,10 +2903,21 @@ struct OpenListFavoritesSheet: View {
         .task { await load() }
     }
 
+    private func vpsStatusColor(_ status: PendingVPSDownloadStatus) -> Color {
+        switch status {
+        case .queued: return .cyan
+        case .downloading: return .blue
+        case .pendingDelete: return .green
+        case .retryWait: return .orange
+        case .failed: return .red
+        }
+    }
+
     private func statusColor(_ status: String) -> Color {
         switch status {
-        case "done", "done_readonly": return .green
+        case "done", "done_readonly", "done_downloaded": return .green
         case "failed": return .red
+        case "pending_download": return .cyan
         case "waiting_pc", "retry_wait": return .orange
         default: return .blue
         }
@@ -2783,6 +2929,9 @@ struct OpenListFavoritesSheet: View {
             await MainActor.run {
                 items = resp.items ?? []
                 pending = resp.pending ?? 0
+                if settings.isOpenListVPS {
+                    vpsDownloads.mergeFromVPSTasks(items)
+                }
                 loading = false
             }
         } else {
