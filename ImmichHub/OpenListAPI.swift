@@ -38,8 +38,8 @@ final class OpenListAPI: @unchecked Sendable {
     private let diskCacheDir: URL
     private let diskQueue = DispatchQueue(label: "com.immichhub.ol.diskcache", qos: .utility)
     private var diskWriteCounter = 0
-    private let diskCacheMaxBytes: Int64 = 420 * 1024 * 1024
-    private let diskCacheTargetBytes: Int64 = 300 * 1024 * 1024
+    private let diskCacheMaxBytes: Int64 = 600 * 1024 * 1024
+    private let diskCacheTargetBytes: Int64 = 420 * 1024 * 1024
 
     // Persistent sliding-window concurrent prefetchers: keep in-flight upcoming photos alive across swipes/deletes!
     let viewerPrefetchWindow = OpenListPrefetchWindow()
@@ -47,8 +47,8 @@ final class OpenListAPI: @unchecked Sendable {
 
     private init() {
         let lanCfg = URLSessionConfiguration.default
-        lanCfg.timeoutIntervalForRequest = 60
-        lanCfg.timeoutIntervalForResource = 180
+        lanCfg.timeoutIntervalForRequest = 15
+        lanCfg.timeoutIntervalForResource = 60
         lanCfg.httpMaximumConnectionsPerHost = 10
         lanCfg.waitsForConnectivity = true
         self.lanSession = URLSession(configuration: lanCfg)
@@ -61,8 +61,8 @@ final class OpenListAPI: @unchecked Sendable {
         self.vpsSession = URLSession(configuration: vpsCfg)
 
         let lanPrioCfg = URLSessionConfiguration.default
-        lanPrioCfg.timeoutIntervalForRequest = 60
-        lanPrioCfg.timeoutIntervalForResource = 180
+        lanPrioCfg.timeoutIntervalForRequest = 15
+        lanPrioCfg.timeoutIntervalForResource = 60
         lanPrioCfg.httpMaximumConnectionsPerHost = 6
         lanPrioCfg.waitsForConnectivity = true
         self.lanPrioritySession = URLSession(configuration: lanPrioCfg)
@@ -475,12 +475,40 @@ final class OpenListAPI: @unchecked Sendable {
     }
 
     /// Pre-decodes a disk-cached image into RAM cache off-thread so swiping to the next photo is 0ms instant!
+    /// Uses 2560px display cap for LAN originals (2.25x less RAM & 2x faster decode than 3840px while preserving
+    /// full iPhone Retina sharpness; lossless raw bytes stay intact in disk/rawOrigCache for Crop/Share/Save).
     func warmMemoryCacheFromDisk(fileId: String, mode: String) {
         let buster = cacheBuster(for: fileId)
         if cachedUIImageMemory(for: fileId, mode: mode, buster: buster) != nil { return }
-        let maxPixelSize = (mode == "thumb") ? 720 : ((mode == "preview") ? 2048 : 3840)
+        let maxPixelSize = (mode == "thumb") ? 720 : ((mode == "preview") ? 2048 : 2560)
         Task.detached(priority: .utility) { [weak self] in
             _ = await self?.cachedUIImageFromDisk(for: fileId, mode: mode, buster: buster, maxPixelSize: maxPixelSize)
+        }
+    }
+
+    /// Downloads raw original bytes straight into iPhone NVMe disk cache WITHOUT decoding into RAM `originalCache`,
+    /// preventing far-ahead 15-20MB LAN photos (offsets 7..16) from evicting near-ahead photos (offsets 1..6)!
+    func prefetchRawToDiskOnly(settings: HubSettings, fileId: String, mode: String) async {
+        if isCachedLocally(fileId: fileId, mode: mode) { return }
+        let buster = cacheBuster(for: fileId)
+        var path = "/api/openlist/media/\(fileId)?mode=\(mode)&prefetch=1"
+        if !buster.isEmpty { path += "&t=\(buster)" }
+        guard let req = try? makeRequest(settings: settings, path: path, method: "GET", timeout: 15) else { return }
+        let sess = session(for: settings, highPriority: false)
+        do {
+            let (data, resp) = try await performDataRequest(req, using: sess, priority: URLSessionTask.lowPriority)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200, !data.isEmpty else { return }
+            let mime = http.value(forHTTPHeaderField: "Content-Type") ?? Self.sniffMIME(from: data)
+            if HubAPIError.looksLikeNonImage(data, mime: mime) != nil { return }
+            if mode == "original" {
+                let rawKey = buster.isEmpty ? "origraw|\(fileId)" : "origraw|\(fileId)|\(buster)"
+                diskWrite(key: rawKey, data: data)
+            } else {
+                let baseKey = buster.isEmpty ? "\(mode)|\(fileId)" : "\(mode)|\(fileId)|\(buster)"
+                diskWrite(key: baseKey, data: data)
+            }
+        } catch {
+            // Best-effort disk warm
         }
     }
 
@@ -690,7 +718,7 @@ final class OpenListAPI: @unchecked Sendable {
         switch mode {
         case "thumb": maxPixelSize = 720
         case "preview": maxPixelSize = 2048
-        default: maxPixelSize = 3840
+        default: maxPixelSize = 2560
         }
 
         if let diskHit = await cachedUIImageFromDisk(for: fileId, mode: mode, buster: buster, maxPixelSize: maxPixelSize) {
@@ -1408,6 +1436,7 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
         let fileId: String
         let mode: String
         let settings: HubSettings
+        let decodeToRAM: Bool
     }
 
     private let lock = NSLock()
@@ -1426,12 +1455,14 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
     private var batchUnsupportedBase: String = ""
 
     func update(ids: [String], mode: String, settings: HubSettings, maxConcurrent: Int) {
-        let cap = max(1, min(4, maxConcurrent))
+        let cap = max(1, min(6, maxConcurrent))
         let baseURL = settings.olNormalizedBaseURL
         let cleanIds = ids.filter { !$0.isEmpty }
 
-        // Always pre-warm RAM decode for the nearest 4 already-disk-cached upcoming photos -> 0ms instant swipe!
-        for fid in cleanIds.prefix(4) {
+        // Pre-warm RAM decode for the nearest 6 already-disk-cached upcoming photos -> 0ms instant swipe!
+        // On LAN (2560px cap = ~14MB/img), 6 photos use ~84MB inside the 220MB originalCache -> ZERO self-eviction!
+        let nearDecodeCount = 6
+        for fid in cleanIds.prefix(nearDecodeCount) {
             if OpenListAPI.shared.isCachedLocally(fileId: fid, mode: mode) {
                 OpenListAPI.shared.warmMemoryCacheFromDisk(fileId: fid, mode: mode)
             }
@@ -1472,11 +1503,13 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
 
         var desired = Set<String>()
         var nextQueue: [Item] = []
-        for fid in cleanIds {
+        for (idx, fid) in cleanIds.enumerated() {
             let k = "\(baseURL)|\(mode)|\(fid)"
             if desired.insert(k).inserted {
                 if !OpenListAPI.shared.isCachedLocally(fileId: fid, mode: mode) {
-                    nextQueue.append(Item(key: k, fileId: fid, mode: mode, settings: settings))
+                    // Two-tier LAN prefetch: nearest 6 decode straight into RAM; offsets 7..16 stream raw bytes to disk only!
+                    let decodeNow = (mode != "original") || (idx < nearDecodeCount)
+                    nextQueue.append(Item(key: k, fileId: fid, mode: mode, settings: settings, decodeToRAM: decodeNow))
                 }
             }
         }
@@ -1603,14 +1636,22 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
                 continue
             }
             let task = Task.detached(priority: .utility) { [weak self] in
-                _ = try? await OpenListAPI.shared.fetchImage(
-                    settings: next.settings,
-                    fileId: next.fileId,
-                    mode: next.mode,
-                    highPriority: false,
-                    deferIfMiss: false,
-                    prefetch: true
-                )
+                if next.decodeToRAM {
+                    _ = try? await OpenListAPI.shared.fetchImage(
+                        settings: next.settings,
+                        fileId: next.fileId,
+                        mode: next.mode,
+                        highPriority: false,
+                        deferIfMiss: false,
+                        prefetch: true
+                    )
+                } else {
+                    await OpenListAPI.shared.prefetchRawToDiskOnly(
+                        settings: next.settings,
+                        fileId: next.fileId,
+                        mode: next.mode
+                    )
+                }
                 self?.onTaskFinished(key: next.key)
             }
             running[next.key] = task

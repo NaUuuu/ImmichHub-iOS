@@ -194,8 +194,8 @@ struct ZoomablePhotoView: UIViewRepresentable {
             guard let analyzer = liveTextAnalyzer, let interaction = liveTextInteraction else { return }
             liveTextTask?.cancel()
             liveTextTask = Task { [weak self] in
-                // Short debounce when upgrading preview -> original so OCR runs cleanly once without stutter
-                try? await Task.sleep(nanoseconds: 220_000_000)
+                // Debounce OCR by 450ms so rapid 2/sec photo screening never burns Neural Engine/CPU on skipped photos
+                try? await Task.sleep(nanoseconds: 450_000_000)
                 if Task.isCancelled { return }
                 let config = ImageAnalyzer.Configuration([.text, .machineReadableCode])
                 do {
