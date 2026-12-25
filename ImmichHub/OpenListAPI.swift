@@ -54,9 +54,9 @@ final class OpenListAPI: @unchecked Sendable {
         self.lanSession = URLSession(configuration: lanCfg)
 
         let vpsCfg = URLSessionConfiguration.default
-        vpsCfg.timeoutIntervalForRequest = 60
-        vpsCfg.timeoutIntervalForResource = 150
-        vpsCfg.httpMaximumConnectionsPerHost = 6
+        vpsCfg.timeoutIntervalForRequest = 10
+        vpsCfg.timeoutIntervalForResource = 45
+        vpsCfg.httpMaximumConnectionsPerHost = 4
         vpsCfg.waitsForConnectivity = true
         self.vpsSession = URLSession(configuration: vpsCfg)
 
@@ -68,21 +68,21 @@ final class OpenListAPI: @unchecked Sendable {
         self.lanPrioritySession = URLSession(configuration: lanPrioCfg)
 
         let vpsPrioCfg = URLSessionConfiguration.default
-        vpsPrioCfg.timeoutIntervalForRequest = 60
-        vpsPrioCfg.timeoutIntervalForResource = 150
-        vpsPrioCfg.httpMaximumConnectionsPerHost = 4
+        vpsPrioCfg.timeoutIntervalForRequest = 8
+        vpsPrioCfg.timeoutIntervalForResource = 30
+        vpsPrioCfg.httpMaximumConnectionsPerHost = 3
         vpsPrioCfg.waitsForConnectivity = true
         self.vpsPrioritySession = URLSession(configuration: vpsPrioCfg)
 
         let apiCfg = URLSessionConfiguration.default
-        apiCfg.timeoutIntervalForRequest = 25
-        apiCfg.timeoutIntervalForResource = 150
-        apiCfg.httpMaximumConnectionsPerHost = 8
+        apiCfg.timeoutIntervalForRequest = 12
+        apiCfg.timeoutIntervalForResource = 60
+        apiCfg.httpMaximumConnectionsPerHost = 4
         apiCfg.waitsForConnectivity = true
         self.apiSession = URLSession(configuration: apiCfg)
 
-        imageCache.countLimit = 360
-        imageCache.totalCostLimit = 88 * 1024 * 1024
+        imageCache.countLimit = 400
+        imageCache.totalCostLimit = 110 * 1024 * 1024
         originalCache.countLimit = 16
         originalCache.totalCostLimit = 220 * 1024 * 1024
         rawOrigCache.countLimit = 12
@@ -474,6 +474,212 @@ final class OpenListAPI: @unchecked Sendable {
         return false
     }
 
+    /// Pre-decodes a disk-cached image into RAM cache off-thread so swiping to the next photo is 0ms instant!
+    func warmMemoryCacheFromDisk(fileId: String, mode: String) {
+        let buster = cacheBuster(for: fileId)
+        if cachedUIImageMemory(for: fileId, mode: mode, buster: buster) != nil { return }
+        let maxPixelSize = (mode == "thumb") ? 720 : ((mode == "preview") ? 2048 : 3840)
+        Task.detached(priority: .utility) { [weak self] in
+            _ = await self?.cachedUIImageFromDisk(for: fileId, mode: mode, buster: buster, maxPixelSize: maxPixelSize)
+        }
+    }
+
+    /// Stores a streamed frame from POST /api/openlist/media-batch into disk cache (and RAM cache if near the viewer cursor).
+    func ingestStreamedBatchFrame(fileId: String, mode: String, body: Data, preDecodeToRAM: Bool) {
+        guard !body.isEmpty else { return }
+        let buster = cacheBuster(for: fileId)
+        let baseKey = buster.isEmpty ? "\(mode)|\(fileId)" : "\(mode)|\(fileId)|\(buster)"
+        let mime = Self.sniffMIME(from: body)
+        if HubAPIError.looksLikeNonImage(body, mime: mime) != nil { return }
+
+        if mode == "original" {
+            let rawKey = buster.isEmpty ? "origraw|\(fileId)" : "origraw|\(fileId)|\(buster)"
+            rawOrigCache.setObject(RawMediaBox(data: body, mime: mime), forKey: rawKey as NSString, cost: body.count)
+            diskWrite(key: rawKey, data: body)
+        } else {
+            diskWrite(key: baseKey, data: body)
+        }
+
+        if preDecodeToRAM {
+            let maxPixelSize = (mode == "thumb") ? 720 : ((mode == "preview") ? 2048 : 3840)
+            Task.detached(priority: .utility) { [weak self] in
+                guard let self, let img = await Self.decodeImageOffThread(data: body, maxPixelSize: maxPixelSize) else { return }
+                let cost = max(1, Int(img.size.width * img.size.height * img.scale * img.scale * 4))
+                let cache = (mode == "original") ? self.originalCache : self.imageCache
+                cache.setObject(img, forKey: baseKey as NSString, cost: cost)
+            }
+        }
+    }
+
+    /// Streams up to 20 cached images in ONE warm BBR TCP connection via POST /api/openlist/media-batch,
+    /// parsing OLB1 binary frames straight from kernel Data chunks with zero per-byte overhead and 8s stall timeout.
+    func streamMediaBatch(
+        settings: HubSettings,
+        ids: [String],
+        mode: String,
+        preDecodeIds: Set<String>
+    ) async -> (supported: Bool, received: Set<String>, missed: Set<String>) {
+        guard !ids.isEmpty else { return (true, [], []) }
+        guard var req = try? makeRequest(settings: settings, path: "/api/openlist/media-batch", method: "POST", timeout: 8) else {
+            return (true, [], [])
+        }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["ids": ids, "mode": mode])
+
+        final class BatchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+            let mode: String
+            let preDecodeIds: Set<String>
+            let onFrame: (String, UInt8, Data) -> Void
+            let lock = NSLock()
+            var httpStatus: Int = 0
+            var parsedMagic = false
+            var buffer = Data()
+            var received = Set<String>()
+            var missed = Set<String>()
+            var finished = false
+            var continuation: CheckedContinuation<(Bool, Set<String>, Set<String>), Never>?
+
+            init(mode: String, preDecodeIds: Set<String>, onFrame: @escaping (String, UInt8, Data) -> Void) {
+                self.mode = mode
+                self.preDecodeIds = preDecodeIds
+                self.onFrame = onFrame
+            }
+
+            func complete(supported: Bool) {
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                let cont = continuation
+                continuation = nil
+                let rec = received
+                let mis = missed
+                lock.unlock()
+                cont?.resume(returning: (supported, rec, mis))
+            }
+
+            func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                lock.lock()
+                httpStatus = code
+                lock.unlock()
+                if code == 404 || code == 405 {
+                    completionHandler(.cancel)
+                    complete(supported: false)
+                    return
+                }
+                if code != 200 {
+                    completionHandler(.cancel)
+                    complete(supported: true)
+                    return
+                }
+                completionHandler(.allow)
+            }
+
+            func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+                lock.lock()
+                buffer.append(data)
+                var readyFrames: [(String, UInt8, Data)] = []
+                if !parsedMagic {
+                    if buffer.count < 4 {
+                        lock.unlock()
+                        return
+                    }
+                    let magic = Data(buffer.prefix(4))
+                    if magic != Data("OLB1".utf8) {
+                        lock.unlock()
+                        dataTask.cancel()
+                        complete(supported: false)
+                        return
+                    }
+                    buffer.removeFirst(4)
+                    parsedMagic = true
+                }
+                while true {
+                    if buffer.count < 2 { break }
+                    let idLen = Int(buffer[buffer.startIndex]) << 8 | Int(buffer[buffer.startIndex + 1])
+                    let hdrLen = 2 + idLen + 1 + 4
+                    if buffer.count < hdrLen { break }
+                    let sIdx = buffer.startIndex
+                    let st = buffer[sIdx + 2 + idLen]
+                    let b0 = UInt32(buffer[sIdx + 2 + idLen + 1]) << 24
+                    let b1 = UInt32(buffer[sIdx + 2 + idLen + 2]) << 16
+                    let b2 = UInt32(buffer[sIdx + 2 + idLen + 3]) << 8
+                    let b3 = UInt32(buffer[sIdx + 2 + idLen + 4])
+                    let bodyLen = Int(b0 | b1 | b2 | b3)
+                    if bodyLen < 0 || bodyLen > 32 * 1024 * 1024 {
+                        lock.unlock()
+                        dataTask.cancel()
+                        complete(supported: true)
+                        return
+                    }
+                    if buffer.count < hdrLen + bodyLen { break }
+                    let idData = buffer.subdata(in: (sIdx + 2)..<(sIdx + 2 + idLen))
+                    let fid = String(data: idData, encoding: .utf8) ?? ""
+                    let body = bodyLen > 0 ? buffer.subdata(in: (sIdx + hdrLen)..<(sIdx + hdrLen + bodyLen)) : Data()
+                    buffer.removeFirst(hdrLen + bodyLen)
+                    if !fid.isEmpty {
+                        if st == 0 && !body.isEmpty {
+                            received.insert(fid)
+                        } else if st == 1 {
+                            missed.insert(fid)
+                        }
+                        readyFrames.append((fid, st, body))
+                    }
+                }
+                lock.unlock()
+
+                for (fid, st, body) in readyFrames {
+                    onFrame(fid, st, body)
+                }
+            }
+
+            func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                let stCode: Int = lock.withLock { httpStatus }
+                complete(supported: stCode != 404 && stCode != 405)
+            }
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 32
+        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.waitsForConnectivity = false
+
+        let delegate = BatchDelegate(mode: mode, preDecodeIds: preDecodeIds) { [weak self] fid, st, body in
+            if st == 0 && !body.isEmpty {
+                self?.ingestStreamedBatchFrame(fileId: fid, mode: mode, body: body, preDecodeToRAM: preDecodeIds.contains(fid))
+            }
+        }
+        let sess = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        let dataTask = sess.dataTask(with: req)
+        dataTask.priority = URLSessionTask.defaultPriority
+
+        let result: (Bool, Set<String>, Set<String>) = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                delegate.lock.lock()
+                if delegate.finished {
+                    let rec = delegate.received
+                    let mis = delegate.missed
+                    delegate.lock.unlock()
+                    cont.resume(returning: (true, rec, mis))
+                    return
+                }
+                delegate.continuation = cont
+                delegate.lock.unlock()
+                dataTask.resume()
+            }
+        } onCancel: {
+            dataTask.cancel()
+            delegate.complete(supported: true)
+        }
+        sess.finishTasksAndInvalidate()
+        return result
+    }
+
     func fetchImage(settings: HubSettings, fileId: String, mode: String, highPriority: Bool = false, deferIfMiss: Bool = false, prefetch: Bool = false) async throws -> UIImage {
         let buster = cacheBuster(for: fileId)
         if let hit = cachedUIImageMemory(for: fileId, mode: mode, buster: buster) {
@@ -494,6 +700,7 @@ final class OpenListAPI: @unchecked Sendable {
         let baseKey = buster.isEmpty ? "\(mode)|\(fileId)" : "\(mode)|\(fileId)|\(buster)"
         let pfKey = baseKey + "|pf"
         let deferKey = baseKey + "|defer"
+        let isFastVPSPreview = settings.isOpenListVPS && mode == "preview"
         let key: String
         if prefetch {
             key = pfKey
@@ -505,6 +712,30 @@ final class OpenListAPI: @unchecked Sendable {
         let priority = highPriority ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
         let sess = session(for: settings, highPriority: highPriority)
 
+        // Fast-path: if foreground VPS preview sees an in-flight prefetch, wait AT MOST 2.2s on it
+        // instead of ever stalling 20s behind a dead cross-border prefetch socket!
+        if isFastVPSPreview && highPriority && !prefetch {
+            let existingPf: Task<UIImage, Error>? = inFlightLock.withLock { inFlight[pfKey]?.task }
+            if let pfTask = existingPf {
+                let quickHit: UIImage? = await withTaskGroup(of: UIImage?.self) { group in
+                    group.addTask { try? await pfTask.value }
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: 2_200_000_000)
+                        return nil
+                    }
+                    let first = await group.next() ?? nil
+                    group.cancelAll()
+                    return first
+                }
+                if let img = quickHit {
+                    return img
+                }
+                if let memHit = cachedUIImageMemory(for: fileId, mode: mode, buster: buster) {
+                    return memHit
+                }
+            }
+        }
+
         let entry: InFlightEntry = inFlightLock.withLock {
             if prefetch {
                 if let existing = inFlight[pfKey] {
@@ -512,9 +743,7 @@ final class OpenListAPI: @unchecked Sendable {
                     return existing
                 }
             } else if deferIfMiss {
-                // Coalesce onto an already-running fast prefetch (?prefetch=1) so cache hits finish immediately
-                // AND cache misses still return 202 in <2ms! NEVER stall behind a slow non-defer foreground download!
-                if let existing = inFlight[pfKey] {
+                if !isFastVPSPreview, let existing = inFlight[pfKey] {
                     existing.waiters += 1
                     return existing
                 }
@@ -537,14 +766,54 @@ final class OpenListAPI: @unchecked Sendable {
                 }
                 if !buster.isEmpty { path += "&t=\(buster)" }
                 var lastErr: Error = HubAPIError.invalidImage
-                let maxAttempts = (prefetch || deferIfMiss) ? 1 : 3
-                let backoffsNs: [UInt64] = [900_000_000, 2_200_000_000]
+                // For foreground VPS previews, allow 1 immediate fresh-socket retry on TCP stall/drop (kills 20s hangs!)
+                let maxAttempts: Int
+                if prefetch {
+                    maxAttempts = 1
+                } else if isFastVPSPreview && highPriority {
+                    maxAttempts = 2
+                } else if deferIfMiss {
+                    maxAttempts = 1
+                } else {
+                    maxAttempts = 3
+                }
+                let backoffsNs: [UInt64] = isFastVPSPreview ? [150_000_000] : [900_000_000, 2_200_000_000]
                 for attempt in 0..<maxAttempts {
                     if Task.isCancelled { throw CancellationError() }
+                    // Re-check local cache before retry in case streaming batch just delivered this exact photo!
+                    if attempt > 0 {
+                        if let memHit = self.cachedUIImageMemory(for: fileId, mode: mode, buster: buster) {
+                            return memHit
+                        }
+                        if let dHit = await self.cachedUIImageFromDisk(for: fileId, mode: mode, buster: buster, maxPixelSize: maxPixelSize) {
+                            return dHit
+                        }
+                    }
                     do {
-                        let reqTimeout: TimeInterval = (deferIfMiss || prefetch) ? (mode == "original" ? 30 : 20) : (mode == "original" ? 120 : 65)
-                        let req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: reqTimeout)
-                        let (data, resp) = try await self.performDataRequest(req, using: sess, priority: priority)
+                        let reqTimeout: TimeInterval
+                        if isFastVPSPreview {
+                            reqTimeout = (attempt == 0) ? (prefetch ? 8 : 6.5) : 6.0
+                        } else {
+                            reqTimeout = (deferIfMiss || prefetch) ? (mode == "original" ? 30 : 12) : (mode == "original" ? 120 : 30)
+                        }
+                        var req = try self.makeRequest(settings: settings, path: path, method: "GET", timeout: reqTimeout)
+                        let useFreshSocket = (isFastVPSPreview && attempt > 0)
+                        var activeSess = sess
+                        var tempSess: URLSession? = nil
+                        if useFreshSocket {
+                            // Bypass any half-open keep-alive socket with a crisp fresh TCP connection!
+                            let eCfg = URLSessionConfiguration.ephemeral
+                            eCfg.timeoutIntervalForRequest = 6.0
+                            eCfg.timeoutIntervalForResource = 12.0
+                            eCfg.waitsForConnectivity = false
+                            let es = URLSession(configuration: eCfg)
+                            tempSess = es
+                            activeSess = es
+                            req.setValue("close", forHTTPHeaderField: "Connection")
+                        }
+                        defer { tempSess?.finishTasksAndInvalidate() }
+
+                        let (data, resp) = try await self.performDataRequest(req, using: activeSess, priority: priority)
                         guard let http = resp as? HTTPURLResponse else {
                             throw HubAPIError.invalidImage
                         }
@@ -586,7 +855,6 @@ final class OpenListAPI: @unchecked Sendable {
                         if let urlErr = error as? URLError, urlErr.code == .cancelled { throw error }
                         if case HubAPIError.warmingDeferred = error { throw error }
                         if case HubAPIError.corruptImage = error { throw error }
-                        // Never retry 4xx (e.g. 404 ghost file evicted by server, 422 corrupt image) -> zero wasted traffic!
                         if case HubAPIError.httpError(let code, _) = error, code >= 400 && code < 500 { throw error }
                         if attempt < backoffsNs.count && attempt + 1 < maxAttempts {
                             try? await Task.sleep(nanoseconds: backoffsNs[attempt])
@@ -1129,10 +1397,11 @@ final class OpenListAPI: @unchecked Sendable {
     }
 }
 
-/// Sliding-window concurrent prefetcher for OpenList browsing:
-/// - Keeps in-flight downloads for upcoming photos ALIVE across swipes/deletes/favorites (never kills 80%-done downloads!).
-/// - Cancels ONLY tasks that have left the lookahead window.
-/// - Runs bounded concurrency (e.g. 3 concurrent on VPS, 2 on LAN) so fast screening stays 0ms instant!
+/// Sliding-window prefetcher for OpenList browsing:
+/// - In VPS preview mode: streams batches of up to 10 upcoming photos over ONE warm BBR TCP connection
+///   via POST /api/openlist/media-batch (eliminating per-image cross-border RTT & TCP slow-start!) and pre-decodes
+///   the nearest 6 upcoming photos straight into RAM for true 0ms swiping/screening.
+/// - In LAN mode (or fallback): keeps bounded concurrent ?prefetch=1 downloads alive across swipes/deletes.
 final class OpenListPrefetchWindow: @unchecked Sendable {
     private struct Item {
         let key: String
@@ -1148,17 +1417,64 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
     private var maxConcurrent: Int = 2
     private var activeBaseURL: String = ""
 
+    // VPS streaming batch state
+    private var batchTask: Task<Void, Never>?
+    private var batchOrderedIds: [String] = []
+    private var batchMode: String = "preview"
+    private var batchSettings: HubSettings?
+    private var missCooldowns: [String: Date] = [:]
+    private var batchUnsupportedBase: String = ""
+
     func update(ids: [String], mode: String, settings: HubSettings, maxConcurrent: Int) {
         let cap = max(1, min(4, maxConcurrent))
         let baseURL = settings.olNormalizedBaseURL
-        var orderedKeys: [String] = []
+        let cleanIds = ids.filter { !$0.isEmpty }
+
+        // Always pre-warm RAM decode for the nearest 4 already-disk-cached upcoming photos -> 0ms instant swipe!
+        for fid in cleanIds.prefix(4) {
+            if OpenListAPI.shared.isCachedLocally(fileId: fid, mode: mode) {
+                OpenListAPI.shared.warmMemoryCacheFromDisk(fileId: fid, mode: mode)
+            }
+        }
+
+        // VPS preview streaming batch path (10 photos per single warm TCP stream!)
+        if settings.isOpenListVPS && mode == "preview" && !baseURL.isEmpty {
+            var cancelSingles: [Task<Void, Never>] = []
+            var cancelBatch: Task<Void, Never>? = nil
+            lock.lock()
+            let routeChanged = !activeBaseURL.isEmpty && activeBaseURL != baseURL
+            if routeChanged {
+                cancelSingles = Array(running.values)
+                running.removeAll()
+                queue.removeAll()
+                cancelBatch = batchTask
+                batchTask = nil
+                missCooldowns.removeAll()
+            }
+            let useBatch = (batchUnsupportedBase != baseURL)
+            if useBatch {
+                self.activeBaseURL = baseURL
+                self.batchOrderedIds = cleanIds
+                self.batchMode = mode
+                self.batchSettings = settings
+                if batchTask == nil {
+                    pumpBatchLocked()
+                }
+                lock.unlock()
+                for t in cancelSingles { t.cancel() }
+                cancelBatch?.cancel()
+                return
+            }
+            lock.unlock()
+            for t in cancelSingles { t.cancel() }
+            cancelBatch?.cancel()
+        }
+
         var desired = Set<String>()
         var nextQueue: [Item] = []
-
-        for fid in ids where !fid.isEmpty {
+        for fid in cleanIds {
             let k = "\(baseURL)|\(mode)|\(fid)"
             if desired.insert(k).inserted {
-                orderedKeys.append(k)
                 if !OpenListAPI.shared.isCachedLocally(fileId: fid, mode: mode) {
                     nextQueue.append(Item(key: k, fileId: fid, mode: mode, settings: settings))
                 }
@@ -1166,8 +1482,13 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
         }
 
         var toCancel: [Task<Void, Never>] = []
+        var cancelBatch: Task<Void, Never>? = nil
         lock.lock()
         let routeChanged = !activeBaseURL.isEmpty && activeBaseURL != baseURL
+        if routeChanged {
+            cancelBatch = batchTask
+            batchTask = nil
+        }
         self.activeBaseURL = baseURL
         self.maxConcurrent = cap
         self.desiredKeys = desired
@@ -1179,6 +1500,7 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
         pumpLocked()
         lock.unlock()
 
+        cancelBatch?.cancel()
         for t in toCancel {
             t.cancel()
         }
@@ -1187,12 +1509,89 @@ final class OpenListPrefetchWindow: @unchecked Sendable {
     func cancelAll() {
         lock.lock()
         let tasks = Array(running.values)
+        let bt = batchTask
         running.removeAll()
         queue.removeAll()
         desiredKeys.removeAll()
+        batchOrderedIds.removeAll()
+        batchTask = nil
         lock.unlock()
+        bt?.cancel()
         for t in tasks {
             t.cancel()
+        }
+    }
+
+    private func pumpBatchLocked() {
+        guard batchTask == nil, let st = batchSettings else { return }
+        let now = Date()
+        let mode = batchMode
+        let baseURL = activeBaseURL
+        let preDecodeIds = Set(batchOrderedIds.prefix(6))
+
+        var chunk: [String] = []
+        for fid in batchOrderedIds {
+            if chunk.count >= 10 { break }
+            if OpenListAPI.shared.isCachedLocally(fileId: fid, mode: mode) { continue }
+            if let cd = missCooldowns[fid], cd > now { continue }
+            if !chunk.contains(fid) {
+                chunk.append(fid)
+            }
+        }
+        guard !chunk.isEmpty else { return }
+
+        batchTask = Task.detached(priority: .utility) { [weak self] in
+            let res = await OpenListAPI.shared.streamMediaBatch(
+                settings: st,
+                ids: chunk,
+                mode: mode,
+                preDecodeIds: preDecodeIds
+            )
+            self?.onBatchFinished(baseURL: baseURL, requested: chunk, res: res)
+        }
+    }
+
+    private func onBatchFinished(baseURL: String, requested: [String], res: (supported: Bool, received: Set<String>, missed: Set<String>)) {
+        let shouldBackoff: Bool
+        lock.lock()
+        batchTask = nil
+        if activeBaseURL != baseURL {
+            lock.unlock()
+            return
+        }
+        if !res.supported {
+            batchUnsupportedBase = baseURL
+            let ids = batchOrderedIds
+            let mode = batchMode
+            let st = batchSettings
+            lock.unlock()
+            if let st { update(ids: ids, mode: mode, settings: st, maxConcurrent: 3) }
+            return
+        }
+        let now = Date()
+        for mid in res.missed {
+            missCooldowns[mid] = now.addingTimeInterval(8.0)
+        }
+        if missCooldowns.count > 400 {
+            missCooldowns = missCooldowns.filter { $0.value > now }
+        }
+        // If batch completed with 0 received and 0 missed (transient network error), pause 1.2s before next wave
+        shouldBackoff = res.received.isEmpty && res.missed.isEmpty
+        if !shouldBackoff {
+            pumpBatchLocked()
+        }
+        lock.unlock()
+
+        if shouldBackoff {
+            Task.detached(priority: .utility) { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard let self else { return }
+                self.lock.lock()
+                if self.activeBaseURL == baseURL && self.batchTask == nil {
+                    self.pumpBatchLocked()
+                }
+                self.lock.unlock()
+            }
         }
     }
 

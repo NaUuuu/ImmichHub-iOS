@@ -139,6 +139,8 @@ struct OpenListSpaceView: View {
     @State private var scanPollTask: Task<Void, Never>?
     @State private var refillTask: Task<Void, Never>?
     @State private var isRefilling = false
+    @State private var pendingVPSDeleteItems: [OpenListItem] = []
+    @State private var vpsDeleteFlushTask: Task<Void, Never>?
 
     // Strictly isolated per-route (LAN vs VPS) browsing memory & progress so switching routes is 0ms instant
     // and NEVER overwrites or mixes LAN's feed with VPS's feed!
@@ -258,8 +260,18 @@ struct OpenListSpaceView: View {
             guard viewerOpen, !viewerIsTrash, newIdx >= 0, newIdx < randomItems.count else { return }
             recordOpenListCursor(randomItems[newIdx].id)
         }
+        .onChange(of: viewerOpen) { isOpen in
+            // CRITICAL: While fullscreen Viewer is active, pause background grid prefetching so 100% of VPS bandwidth
+            // and TCP slots serve the Viewer's 24-photo streaming lookahead buffer!
+            if isOpen {
+                OpenListAPI.shared.gridPrefetchWindow.cancelAll()
+            } else {
+                flushPendingVPSDeletesNow()
+            }
+        }
         .onDisappear {
             saveCurrentBucketState()
+            flushPendingVPSDeletesNow()
             scanPollTask?.cancel()
             refillTask?.cancel()
         }
@@ -901,9 +913,10 @@ struct OpenListSpaceView: View {
             routeStates[key] = st
         }
         let s = settings
+        let delayNs: UInt64 = s.isOpenListVPS ? 2_000_000_000 : 500_000_000
         cursorSyncTask?.cancel()
         cursorSyncTask = Task {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: delayNs)
             if Task.isCancelled { return }
             await OpenListAPI.shared.saveProgress(settings: s, cursorId: fileId)
         }
@@ -1112,7 +1125,27 @@ struct OpenListSpaceView: View {
             if randomItems.isEmpty { viewerOpen = false }
             else if viewerIndex >= randomItems.count { viewerIndex = randomItems.count - 1 }
         }
+        saveCurrentBucketState()
         scheduleRollingRefill()
+
+        // In VPS mode, coalesce rapid consecutive deletes (350ms window) into a single batched POST /delete
+        // so screening at 2 photos/sec doesn't flood cross-border TCP sockets!
+        if settings.isOpenListVPS {
+            if !pendingVPSDeleteItems.contains(where: { $0.id == item.id }) {
+                pendingVPSDeleteItems.append(item)
+            }
+            trashTotal += 1
+            vpsDeleteFlushTask?.cancel()
+            vpsDeleteFlushTask = Task {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    flushPendingVPSDeletesNow()
+                }
+            }
+            return
+        }
+
         let s = settings
         Task {
             var lastErr: Error?
@@ -1139,6 +1172,47 @@ struct OpenListSpaceView: View {
                     randomItems.insert(item, at: pos)
                 }
                 showToast("移入回收站失败（已还原）: \(lastErr?.localizedDescription ?? "网络异常")")
+            }
+        }
+    }
+
+    private func flushPendingVPSDeletesNow() {
+        vpsDeleteFlushTask?.cancel()
+        vpsDeleteFlushTask = nil
+        let batch = pendingVPSDeleteItems
+        guard !batch.isEmpty else { return }
+        pendingVPSDeleteItems.removeAll()
+
+        let ids = batch.map { $0.id }
+        let s = settings
+        Task {
+            var lastErr: Error?
+            let backoffs: [UInt64] = [600_000_000, 1_500_000_000]
+            for attempt in 0..<3 {
+                do {
+                    let res = try await OpenListAPI.shared.softDelete(settings: s, ids: ids)
+                    await MainActor.run {
+                        if let tc = res.trash_count {
+                            trashTotal = tc
+                        }
+                    }
+                    return
+                } catch {
+                    lastErr = error
+                    if attempt < backoffs.count {
+                        try? await Task.sleep(nanoseconds: backoffs[attempt])
+                    }
+                }
+            }
+            // All retries failed: restore items so nothing is silently lost!
+            await MainActor.run {
+                let existing = Set(randomItems.map { $0.id })
+                let toRestore = batch.filter { !existing.contains($0.id) }
+                if !toRestore.isEmpty {
+                    randomItems.insert(contentsOf: toRestore, at: 0)
+                }
+                trashTotal = max(0, trashTotal - toRestore.count)
+                showToast("移入回收站失败（已还原 \(toRestore.count) 张）: \(lastErr?.localizedDescription ?? "网络异常")")
             }
         }
     }
@@ -1221,7 +1295,10 @@ struct OpenListSpaceView: View {
                 if !toAppend.isEmpty {
                     randomItems.append(contentsOf: toAppend)
                     saveCurrentBucketState()
-                    preloadOpenListItems(toAppend, limit: 8)
+                    // Never steal VPS connections for far-tail items while user is actively screening in fullscreen Viewer!
+                    if !viewerOpen {
+                        preloadOpenListItems(toAppend, limit: 8)
+                    }
                 }
             }
         } catch {
@@ -1919,7 +1996,9 @@ struct OpenListViewerView: View {
 
     private func updateSlidingPrefetchWindow() {
         guard !items.isEmpty else { return }
-        let aheadCount = settings.isOpenListLAN ? 10 : 8
+        // In VPS mode, maintain a deep 24-photo lookahead buffer via streaming /api/openlist/media-batch
+        // so even 5-10s mobile network dips are completely invisible during rapid screening!
+        let aheadCount = settings.isOpenListLAN ? 10 : 24
         let nextMode = settings.isOpenListLAN ? "original" : "preview"
         let conc = 3
         let upcomingIds: [String] = (1...aheadCount).compactMap { offset in
