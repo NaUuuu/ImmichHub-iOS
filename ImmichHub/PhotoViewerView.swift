@@ -715,15 +715,19 @@ struct PhotoViewerView: View {
         }
     }
 
-    // MARK: - Progressive Zero-Stutter Image Loading (LAN 2-Stage + Neighbor Prefetch; Zero-Waste WAN)
+    // MARK: - Progressive Zero-Stutter Image Loading (LAN 2-Stage + 4-Ahead Neighbor Prefetch; Zero-Waste WAN)
     private func prefetchNeighbors() {
         // Strictly NEVER prefetch on WAN: zero wasted data usage & 100% bandwidth reserved for current photo!
         guard !isExternalDataSaver else { return }
-        let nextIdx = currentIndex + 1
-        if nextIdx < items.count {
-            let nextId = items[nextIdx].id
-            HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: "preview")
-            HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: "original")
+        for offset in 1...4 {
+            let nextIdx = currentIndex + offset
+            if nextIdx < items.count {
+                let nextId = items[nextIdx].id
+                if offset == 1 {
+                    HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: "preview")
+                }
+                HubAPI.shared.prefetchImage(settings: settings, assetId: nextId, kind: "original")
+            }
         }
         let prevIdx = currentIndex - 1
         if prevIdx >= 0 {

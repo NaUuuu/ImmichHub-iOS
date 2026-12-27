@@ -1252,6 +1252,7 @@ struct SettingsSheet: View {
     @State private var tokenSyncLoaded = false
     @State private var tokenSyncBusy = false
     @State private var tokenSyncMsg = ""
+    @State private var showDownloadUploadSettings = false
 
     var body: some View {
         NavigationStack {
@@ -1453,6 +1454,27 @@ struct SettingsSheet: View {
                     Text("自动模式优先使用局域网电脑端 OpenList（展示无损原图且支持电脑 GPU 智能去背）；电脑关机或外出时无缝切到 VPS OpenList（展示省流缩略图，收藏后自动排队待电脑上线传回 Immich）。首次在局域网连接会自动同步 VPS 地址与密钥。")
                 }
 
+                Section("下载页上传 Immich 默认设置") {
+                    Button {
+                        showDownloadUploadSettings = true
+                    } label: {
+                        HStack {
+                            Text("目标相册")
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Text(settings.dlUploadAlbumName.isEmpty ? "仅入库（不加相册）" : settings.dlUploadAlbumName)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    Toggle("上传时默认加为喜爱", isOn: $settings.dlUploadFavorite)
+                    Toggle("上传成功后自动删除本地副本", isOn: $settings.dlDeleteAfterImmichUpload)
+                }
+
                 Section("浏览偏好") {
                     Stepper("每次随机抽取: \(settings.randomCount) 张", value: $settings.randomCount, in: 10...200, step: 10)
                     Stepper("网格列数: \(settings.gridColumns) 列", value: $settings.gridColumns, in: 2...4)
@@ -1488,6 +1510,10 @@ struct SettingsSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showDownloadUploadSettings) {
+            DownloadsUploadSettingsSheet()
+                .environmentObject(settings)
+        }
         .task {
             if !tokenSyncLoaded, let st = try? await OpenListAPI.shared.fetchTokenSyncStatus(settings: settings) {
                 await MainActor.run {

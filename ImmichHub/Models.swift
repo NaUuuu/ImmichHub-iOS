@@ -357,6 +357,11 @@ final class HubSettings: ObservableObject {
     @AppStorage("olTrashTTLMinutes") var olTrashTTLMinutes: Int = 15
     @AppStorage("olRollingRefill") var olRollingRefill: Bool = true
 
+    // Downloads page 1-tap Immich upload preferences (configured in settings / top-bar sheet, never blocking upload!)
+    @AppStorage("dlUploadAlbumName") var dlUploadAlbumName: String = ""
+    @AppStorage("dlUploadFavorite") var dlUploadFavorite: Bool = false
+    @AppStorage("dlDeleteAfterImmichUpload") var dlDeleteAfterImmichUpload: Bool = false
+
     // Live active resolved endpoint for HubServer mode
     @Published var activeRoute: ActiveRouteKind = .discovering
     @Published var activeResolvedURL: String = ""

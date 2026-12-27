@@ -42,6 +42,7 @@ struct DownloadsSpaceView: View {
     @EnvironmentObject var settings: HubSettings
     @ObservedObject private var downloads = LocalDownloadsManager.shared
     @ObservedObject private var vpsDownloads = VPSFavoriteDownloadManager.shared
+    @ObservedObject private var uploadQueue = LocalImmichUploadQueue.shared
     let onOpenSettings: () -> Void
 
     @State private var subTab: DownloadsSubTab = .downloads
@@ -57,8 +58,7 @@ struct DownloadsSpaceView: View {
     @State private var sharePayload: SharePayload?
     @State private var showEmptyTrashAlert = false
     @State private var showVPSQueueSheet = false
-    @State private var uploadBatchItems: [DownloadedPhoto] = []
-    @State private var showUploadSheet = false
+    @State private var showUploadSettingsSheet = false
     @State private var isBatchWorking = false
     @State private var toastMessage: String?
 
@@ -186,16 +186,14 @@ struct DownloadsSpaceView: View {
             VPSPendingDownloadsSheet()
                 .environmentObject(settings)
         }
-        .sheet(isPresented: $showUploadSheet) {
-            DownloadsUploadToImmichSheet(
-                items: uploadBatchItems,
-                downloads: downloads
-            ) { summary in
-                selectedIds.removeAll()
-                if filteredItems.isEmpty { selectMode = false }
-                showToast(summary)
+        .sheet(isPresented: $showUploadSettingsSheet) {
+            DownloadsUploadSettingsSheet()
+                .environmentObject(settings)
+        }
+        .onChange(of: uploadQueue.lastResultToken) { _ in
+            if let msg = uploadQueue.lastResultMessage, !msg.isEmpty {
+                showToast(msg)
             }
-            .environmentObject(settings)
         }
         .alert("立即清空下载回收站？", isPresented: $showEmptyTrashAlert) {
             Button("取消", role: .cancel) {}
@@ -287,6 +285,19 @@ struct DownloadsSpaceView: View {
                     .buttonStyle(LiquidPressButtonStyle())
                 }
             } else {
+                Button {
+                    Haptics.light()
+                    showUploadSettingsSheet = true
+                } label: {
+                    Image(systemName: "icloud.and.arrow.up")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(settings.dlUploadAlbumName.isEmpty && !settings.dlDeleteAfterImmichUpload ? .white : Color(red: 0.35, green: 0.82, blue: 1.0))
+                        .frame(width: 42, height: 42)
+                        .contentShape(Circle())
+                        .liquidGlassCircle()
+                }
+                .buttonStyle(LiquidPressButtonStyle())
+
                 if !filteredItems.isEmpty {
                     Button {
                         Haptics.light()
@@ -532,10 +543,47 @@ struct DownloadsSpaceView: View {
 
     // MARK: - Downloads Grid
 
+    @ViewBuilder
+    private var immichUploadProgressBanner: some View {
+        if uploadQueue.isUploading {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .tint(Color(red: 0.35, green: 0.85, blue: 1.0))
+                    .scaleEffect(0.85)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("正在后台上传到 Immich · \(uploadQueue.doneInBatch) / \(uploadQueue.totalInBatch)")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    if !uploadQueue.currentFileName.isEmpty {
+                        Text(uploadQueue.currentFileName)
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.68))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.blue.opacity(0.22))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color(red: 0.35, green: 0.85, blue: 1.0).opacity(0.35), lineWidth: 0.8)
+                    )
+            )
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+        }
+    }
+
     private var downloadsGridView: some View {
         let displayItems = filteredItems
         return ScrollView {
             VStack(spacing: 0) {
+                immichUploadProgressBanner
                 vpsPendingBanner
 
                 if downloads.items.isEmpty {
@@ -584,7 +632,18 @@ struct DownloadsSpaceView: View {
                                         .padding(6)
                                 }
                                 .overlay(alignment: .topLeading) {
-                                    if item.uploadedToImmich == true {
+                                    if uploadQueue.uploadingIds.contains(item.id) {
+                                        HStack(spacing: 4) {
+                                            ProgressView().tint(.white).scaleEffect(0.55)
+                                            Text("上传中")
+                                                .font(.system(size: 9, weight: .bold))
+                                        }
+                                        .foregroundColor(Color(red: 0.35, green: 0.85, blue: 1.0))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2.5)
+                                        .background(Color.black.opacity(0.68), in: Capsule())
+                                        .padding(6)
+                                    } else if item.uploadedToImmich == true {
                                         HStack(spacing: 3) {
                                             Image(systemName: "checkmark.icloud.fill")
                                                 .font(.system(size: 9.5, weight: .bold))
@@ -771,11 +830,18 @@ struct DownloadsSpaceView: View {
 
             Button {
                 guard !selectedIds.isEmpty else { return }
-                Haptics.light()
                 let chosen = currentVisible.filter { selectedIds.contains($0.id) }
                 guard !chosen.isEmpty else { return }
-                uploadBatchItems = chosen
-                showUploadSheet = true
+                let added = uploadQueue.enqueue(items: chosen, settings: settings)
+                selectedIds.removeAll()
+                selectMode = false
+                Haptics.light()
+                if added > 0 {
+                    let target = settings.dlUploadAlbumName.isEmpty ? "Immich" : "相册「\(settings.dlUploadAlbumName)」"
+                    showToast("已开始后台上传 \(added) 张到 \(target)")
+                } else {
+                    showToast("所选图片已在上传队列中")
+                }
             } label: {
                 VStack(spacing: 2) {
                     Image(systemName: "icloud.and.arrow.up")
@@ -998,6 +1064,7 @@ private struct LocalEditorSession: Identifiable {
 struct DownloadedPhotoViewerView: View {
     @EnvironmentObject var settings: HubSettings
     @ObservedObject var downloads: LocalDownloadsManager
+    @ObservedObject private var uploadQueue = LocalImmichUploadQueue.shared
     let sourceFilter: String?
     let isTrashMode: Bool
     @Binding var currentIndex: Int
@@ -1017,7 +1084,7 @@ struct DownloadedPhotoViewerView: View {
 
     @State private var sharePayload: SharePayload?
     @State private var editorSession: LocalEditorSession?
-    @State private var showUploadSheet = false
+    @State private var showUploadSettingsSheet = false
 
     private var displayedPhotos: [DownloadedPhoto] {
         if isTrashMode {
@@ -1174,21 +1241,13 @@ struct DownloadedPhotoViewerView: View {
                 await applyEdited(sourceItem: session.item, data: data, saveAsNew: saveAsNew, isPNG: isPNG)
             }
         }
-        .sheet(isPresented: $showUploadSheet) {
-            if let cur = currentItem {
-                DownloadsUploadToImmichSheet(
-                    items: [cur],
-                    downloads: downloads
-                ) { summary in
-                    let rem = displayedPhotos
-                    if rem.isEmpty {
-                        onClose()
-                    } else if currentIndex >= rem.count {
-                        currentIndex = rem.count - 1
-                    }
-                    showToast(summary)
-                }
+        .sheet(isPresented: $showUploadSettingsSheet) {
+            DownloadsUploadSettingsSheet()
                 .environmentObject(settings)
+        }
+        .onChange(of: uploadQueue.lastResultToken) { _ in
+            if let msg = uploadQueue.lastResultMessage, !msg.isEmpty {
+                showToast(msg)
             }
         }
         .onChange(of: displayedPhotos.count) { newCount in
@@ -1285,10 +1344,17 @@ struct DownloadedPhotoViewerView: View {
             Menu {
                 if !isTrashMode {
                     Button {
-                        Haptics.light()
-                        showUploadSheet = true
+                        uploadCurrentDirectly()
                     } label: {
-                        Label("上传到 Immich", systemImage: "icloud.and.arrow.up")
+                        Label("直接上传到 Immich", systemImage: "icloud.and.arrow.up")
+                    }
+
+                    Button {
+                        Haptics.light()
+                        showUploadSettingsSheet = true
+                    } label: {
+                        let alb = settings.dlUploadAlbumName.isEmpty ? "仅入库" : settings.dlUploadAlbumName
+                        Label("Immich 上传设置（\(alb)）", systemImage: "slider.horizontal.3")
                     }
 
                     Button {
@@ -1463,18 +1529,22 @@ struct DownloadedPhotoViewerView: View {
                 GlassDivider()
 
                 Button {
-                    Haptics.light()
-                    showUploadSheet = true
+                    uploadCurrentDirectly()
                 } label: {
+                    let isCurUploading = currentItem.map { uploadQueue.uploadingIds.contains($0.id) } ?? false
                     HStack(spacing: 5) {
-                        Image(systemName: "icloud.and.arrow.up")
-                            .font(.system(size: 15.5, weight: .semibold))
-                        Text("入库")
+                        if isCurUploading {
+                            ProgressView().tint(Color(red: 0.35, green: 0.85, blue: 1.0)).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: currentItem?.uploadedToImmich == true ? "checkmark.icloud.fill" : "icloud.and.arrow.up")
+                                .font(.system(size: 15.5, weight: .semibold))
+                        }
+                        Text(isCurUploading ? "上传中" : "入库")
                             .font(.system(size: 14, weight: .semibold))
                     }
-                    .foregroundColor(Color(red: 0.35, green: 0.85, blue: 1.0))
+                    .foregroundColor(currentItem?.uploadedToImmich == true ? Color(red: 0.30, green: 0.90, blue: 0.45) : Color(red: 0.35, green: 0.85, blue: 1.0))
                     .frame(minWidth: 74, minHeight: 50)
-                    .background(Color.blue.opacity(0.18), in: Capsule())
+                    .background((currentItem?.uploadedToImmich == true ? Color.green : Color.blue).opacity(0.18), in: Capsule())
                     .contentShape(Capsule())
                 }
                 .buttonStyle(LiquidPressButtonStyle(scale: 0.92))
@@ -1493,6 +1563,23 @@ struct DownloadedPhotoViewerView: View {
         recognizedText = ""
         highlightLiveText = false
         visualRotation = 0
+
+        // Pre-decode adjacent local photos (+1, +2, +3, -1) into RAM so swiping 15-20MB downloaded originals is 0ms instant!
+        let list = displayedPhotos
+        var neighbors: [DownloadedPhoto] = []
+        for off in [1, 2, 3, -1] {
+            let idx = currentIndex + off
+            if idx >= 0 && idx < list.count {
+                neighbors.append(list[idx])
+            }
+        }
+        downloads.prefetchDisplayImages(for: neighbors)
+
+        if let memHit = downloads.cachedDisplayImage(for: item) {
+            loadedImage = memHit
+            ambientImage = downloads.cachedThumb(for: item) ?? memHit
+            return
+        }
         if let thumb = downloads.cachedThumb(for: item) {
             ambientImage = thumb
         }
@@ -1501,6 +1588,18 @@ struct DownloadedPhotoViewerView: View {
                 loadedImage = img
                 if ambientImage == nil { ambientImage = img }
             }
+        }
+    }
+
+    private func uploadCurrentDirectly() {
+        guard let item = currentItem else { return }
+        let added = uploadQueue.enqueue(items: [item], settings: settings)
+        Haptics.light()
+        if added > 0 {
+            let target = settings.dlUploadAlbumName.isEmpty ? "Immich" : "相册「\(settings.dlUploadAlbumName)」"
+            showToast("正在后台上传到 \(target)…")
+        } else {
+            showToast("该图片正在上传中…")
         }
     }
 
@@ -1638,32 +1737,15 @@ struct DownloadedPhotoViewerView: View {
     }
 }
 
-// MARK: - Upload Downloaded Photo(s) to Immich Sheet
+// MARK: - Downloads -> Immich Upload Preferences Sheet (Configured Separately So Upload Is 1-Tap Instant!)
 
-struct DownloadsUploadToImmichSheet: View {
-    let items: [DownloadedPhoto]
-    @ObservedObject var downloads: LocalDownloadsManager
-    let onFinished: (String) -> Void
-
+struct DownloadsUploadSettingsSheet: View {
     @EnvironmentObject var settings: HubSettings
     @Environment(\.dismiss) private var dismiss
 
-    @AppStorage("dlDeleteAfterImmichUpload") private var deleteAfterUpload = false
-    @State private var selectedAlbumName = "" // "" = direct to Immich library (no album)
-    @State private var markFavorite = false
     @State private var albums: [HubAlbumSummary] = []
     @State private var loadingAlbums = false
     @State private var albumSearch = ""
-
-    @State private var isUploading = false
-    @State private var uploadedCount = 0
-    @State private var currentFileName = ""
-    @State private var errorNotice: String?
-
-    private var totalBytesFormatted: String {
-        let sum = items.reduce(Int64(0)) { $0 + $1.fileSize }
-        return ByteCountFormatter.string(fromByteCount: sum, countStyle: .file)
-    }
 
     private var filteredAlbums: [HubAlbumSummary] {
         let q = albumSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1684,9 +1766,9 @@ struct DownloadsUploadToImmichSheet: View {
                 Section {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("准备上传 \(items.count) 张图片到 Immich")
+                            Text("下载页一键上传 Immich 设置")
                                 .font(.headline)
-                            Text("总大小 \(totalBytesFormatted) · 当前通道：\(routeLabel)")
+                            Text("在下载页点「入库」或「传Immich」将直接按此配置后台上传，不再弹窗打断 · 通道：\(routeLabel)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -1701,49 +1783,29 @@ struct DownloadsUploadToImmichSheet: View {
                             .font(.caption.weight(.semibold))
                         }
                     }
-
-                    if isUploading {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ProgressView(value: Double(uploadedCount), total: Double(max(1, items.count)))
-                                .tint(Color(red: 0.35, green: 0.78, blue: 1.0))
-                            Text("正在上传 \(uploadedCount + 1) / \(items.count)：\(currentFileName)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                        .padding(.vertical, 4)
-                    }
-
-                    if let err = errorNotice {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundColor(.orange)
-                    }
                 }
 
-                Section("上传选项") {
-                    Toggle("上传时加为喜爱", isOn: $markFavorite)
-                        .disabled(isUploading)
-                    Toggle("上传成功后自动删除本地下载副本", isOn: $deleteAfterUpload)
-                        .disabled(isUploading)
+                Section("默认行为") {
+                    Toggle("上传时加为喜爱", isOn: $settings.dlUploadFavorite)
+                    Toggle("上传成功后自动删除本地下载副本", isOn: $settings.dlDeleteAfterImmichUpload)
                 }
 
-                Section("目标相册（默认仅入库，不加入相册）") {
+                Section("默认目标相册（不选则仅入库）") {
                     Button {
-                        selectedAlbumName = ""
+                        Haptics.light()
+                        settings.dlUploadAlbumName = ""
                     } label: {
                         HStack {
                             Label("仅入库 Immich（不加入相册）", systemImage: "tray.and.arrow.down")
                                 .foregroundColor(.primary)
                             Spacer()
-                            if selectedAlbumName.isEmpty {
+                            if settings.dlUploadAlbumName.isEmpty {
                                 Image(systemName: "checkmark")
                                     .foregroundColor(.blue)
                                     .fontWeight(.semibold)
                             }
                         }
                     }
-                    .disabled(isUploading)
 
                     if loadingAlbums {
                         HStack(spacing: 8) {
@@ -1757,11 +1819,11 @@ struct DownloadsUploadToImmichSheet: View {
                             TextField("搜索相册名称…", text: $albumSearch)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
-                                .disabled(isUploading)
                         }
                         ForEach(filteredAlbums) { alb in
                             Button {
-                                selectedAlbumName = alb.albumName
+                                Haptics.light()
+                                settings.dlUploadAlbumName = alb.albumName
                             } label: {
                                 HStack {
                                     Text(alb.albumName)
@@ -1773,32 +1835,24 @@ struct DownloadsUploadToImmichSheet: View {
                                             .foregroundColor(.secondary)
                                     }
                                     Spacer()
-                                    if selectedAlbumName == alb.albumName {
+                                    if settings.dlUploadAlbumName == alb.albumName {
                                         Image(systemName: "checkmark")
                                             .foregroundColor(.blue)
                                             .fontWeight(.semibold)
                                     }
                                 }
                             }
-                            .disabled(isUploading)
                         }
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("上传到 Immich")
+            .navigationTitle("Immich 上传设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                        .disabled(isUploading)
-                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isUploading ? "上传中…" : "开始上传") {
-                        Task { await runUpload() }
-                    }
-                    .fontWeight(.bold)
-                    .disabled(isUploading || items.isEmpty)
+                    Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
         }
@@ -1821,77 +1875,6 @@ struct DownloadsUploadToImmichSheet: View {
             }
         } else {
             await MainActor.run { loadingAlbums = false }
-        }
-    }
-
-    private func runUpload() async {
-        guard !isUploading else { return }
-        await MainActor.run {
-            isUploading = true
-            uploadedCount = 0
-            errorNotice = nil
-        }
-
-        if settings.mode == .hubServer && (settings.normalizedBaseURL.isEmpty || settings.activeRoute == .offline) {
-            await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
-        }
-        guard !settings.normalizedBaseURL.isEmpty else {
-            await MainActor.run {
-                isUploading = false
-                errorNotice = "当前未连接到 ImmichHub 服务端（局域网或外网地址不可用）"
-            }
-            return
-        }
-
-        var succeededIds = Set<String>()
-        var dupCount = 0
-        var failCount = 0
-        var firstErr = ""
-
-        for item in items {
-            await MainActor.run { currentFileName = item.displayName }
-            do {
-                let (data, mime) = try await downloads.readPhotoData(for: item)
-                let (_, isDup) = try await HubAPI.shared.uploadLocalPhotoToImmich(
-                    settings: settings,
-                    data: data,
-                    filename: item.displayName,
-                    mime: mime,
-                    albumName: selectedAlbumName,
-                    favorite: markFavorite
-                )
-                succeededIds.insert(item.id)
-                if isDup { dupCount += 1 }
-            } catch {
-                failCount += 1
-                if firstErr.isEmpty { firstErr = error.localizedDescription }
-            }
-            await MainActor.run { uploadedCount += 1 }
-        }
-
-        await MainActor.run {
-            isUploading = false
-            if !succeededIds.isEmpty {
-                if deleteAfterUpload {
-                    downloads.deletePhotos(ids: succeededIds)
-                } else {
-                    downloads.markUploadedToImmich(ids: succeededIds)
-                }
-            }
-            if failCount == 0 {
-                Haptics.success()
-                let targetText = selectedAlbumName.isEmpty ? "Immich" : "相册「\(selectedAlbumName)」"
-                let dupNote = dupCount > 0 ? "（含 \(dupCount) 张已存在）" : ""
-                let delNote = deleteAfterUpload ? "，已清理本地副本" : ""
-                onFinished("已上传 \(succeededIds.count) 张到 \(targetText)\(dupNote)\(delNote)")
-                dismiss()
-            } else if !succeededIds.isEmpty {
-                Haptics.warning()
-                errorNotice = "成功 \(succeededIds.count) 张，失败 \(failCount) 张：\(firstErr)"
-            } else {
-                Haptics.warning()
-                errorNotice = "上传失败：\(firstErr)"
-            }
         }
     }
 }

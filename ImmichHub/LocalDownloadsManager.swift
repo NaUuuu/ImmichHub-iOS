@@ -90,8 +90,8 @@ final class LocalDownloadsManager: ObservableObject {
 
         thumbCache.countLimit = 240
         thumbCache.totalCostLimit = 48 * 1024 * 1024
-        fullCache.countLimit = 6
-        fullCache.totalCostLimit = 80 * 1024 * 1024
+        fullCache.countLimit = 10
+        fullCache.totalCostLimit = 160 * 1024 * 1024
 
         loadIndex()
         loadTrashIndex()
@@ -558,7 +558,11 @@ final class LocalDownloadsManager: ObservableObject {
         return img
     }
 
-    func loadDisplayImage(for item: DownloadedPhoto, maxPixelSize: Int = 3840) async -> UIImage? {
+    func cachedDisplayImage(for item: DownloadedPhoto, maxPixelSize: Int = 2560) -> UIImage? {
+        fullCache.object(forKey: "\(item.id)|\(item.revision)|\(maxPixelSize)" as NSString)
+    }
+
+    func loadDisplayImage(for item: DownloadedPhoto, maxPixelSize: Int = 2560) async -> UIImage? {
         let key = "\(item.id)|\(item.revision)|\(maxPixelSize)" as NSString
         if let hit = fullCache.object(forKey: key) {
             return hit
@@ -574,6 +578,22 @@ final class LocalDownloadsManager: ObservableObject {
         return img
     }
 
+    /// Pre-decodes adjacent local photos off-thread into RAM so swiping/deleting 15-20MB downloaded originals is 0ms instant!
+    func prefetchDisplayImages(for neighbors: [DownloadedPhoto], maxPixelSize: Int = 2560) {
+        for item in neighbors {
+            let key = "\(item.id)|\(item.revision)|\(maxPixelSize)" as NSString
+            if fullCache.object(forKey: key) != nil { continue }
+            let url = fileURL(for: item)
+            Task.detached(priority: .utility) { [weak self] in
+                guard let img = Self.decodeLocalImage(at: url, maxPixelSize: maxPixelSize) else { return }
+                let cost = max(1, Int(img.size.width * img.size.height * img.scale * img.scale * 4))
+                await MainActor.run {
+                    self?.fullCache.setObject(img, forKey: key, cost: cost)
+                }
+            }
+        }
+    }
+
     func loadLosslessUIImage(for item: DownloadedPhoto) async -> UIImage? {
         let url = fileURL(for: item)
         return await Task.detached(priority: .userInitiated) {
@@ -584,6 +604,7 @@ final class LocalDownloadsManager: ObservableObject {
 
     private func invalidateCache(for item: DownloadedPhoto) {
         thumbCache.removeObject(forKey: "\(item.id)|\(item.revision)" as NSString)
+        fullCache.removeObject(forKey: "\(item.id)|\(item.revision)|2560" as NSString)
         fullCache.removeObject(forKey: "\(item.id)|\(item.revision)|3840" as NSString)
         fullCache.removeObject(forKey: "\(item.id)|\(item.revision)|0" as NSString)
     }
@@ -655,5 +676,161 @@ final class LocalDownloadsManager: ObservableObject {
             return "\(base).\(fallbackExt)"
         }
         return base
+    }
+}
+
+/// Non-blocking 1-tap background upload queue from the Downloads page to Immich.
+/// Eliminates modal popups & SwiftUI sheet capture bugs while letting users keep browsing/screening smoothly!
+@MainActor
+final class LocalImmichUploadQueue: ObservableObject {
+    static let shared = LocalImmichUploadQueue()
+
+    private struct Job {
+        let item: DownloadedPhoto
+        let albumName: String
+        let favorite: Bool
+        let deleteAfter: Bool
+    }
+
+    @Published private(set) var isUploading = false
+    @Published private(set) var totalInBatch = 0
+    @Published private(set) var doneInBatch = 0
+    @Published private(set) var uploadingIds: Set<String> = []
+    @Published private(set) var currentFileName = ""
+    @Published private(set) var lastResultMessage: String?
+    @Published private(set) var lastResultIsError = false
+    @Published private(set) var lastResultToken = 0
+
+    private var queue: [Job] = []
+    private var activeCount = 0
+    private var succeededInBatch = 0
+    private var duplicatesInBatch = 0
+    private var failedInBatch = 0
+    private var firstErrorInBatch = ""
+    private var lastBatchAlbum = ""
+    private var lastBatchDeleted = false
+    private weak var latestSettings: HubSettings?
+
+    private init() {}
+
+    @discardableResult
+    func enqueue(items: [DownloadedPhoto], settings: HubSettings) -> Int {
+        latestSettings = settings
+        let album = settings.dlUploadAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fav = settings.dlUploadFavorite
+        let delAfter = settings.dlDeleteAfterImmichUpload
+
+        var added = 0
+        for item in items {
+            if uploadingIds.contains(item.id) || queue.contains(where: { $0.item.id == item.id }) {
+                continue
+            }
+            queue.append(Job(item: item, albumName: album, favorite: fav, deleteAfter: delAfter))
+            uploadingIds.insert(item.id)
+            added += 1
+        }
+        guard added > 0 else { return 0 }
+
+        if !isUploading {
+            totalInBatch = added
+            doneInBatch = 0
+            succeededInBatch = 0
+            duplicatesInBatch = 0
+            failedInBatch = 0
+            firstErrorInBatch = ""
+            lastBatchAlbum = album
+            lastBatchDeleted = delAfter
+            isUploading = true
+        } else {
+            totalInBatch += added
+            lastBatchAlbum = album
+            lastBatchDeleted = delAfter
+        }
+
+        pump(settings: settings)
+        return added
+    }
+
+    private func pump(settings: HubSettings) {
+        let maxConc = settings.isExternalDataSaver ? 1 : 2
+        while activeCount < maxConc && !queue.isEmpty {
+            let job = queue.removeFirst()
+            activeCount += 1
+            currentFileName = job.item.displayName
+            Task { [weak self] in
+                await self?.runJob(job, settings: settings)
+            }
+        }
+    }
+
+    private func runJob(_ job: Job, settings: HubSettings) async {
+        defer {
+            activeCount -= 1
+            uploadingIds.remove(job.item.id)
+            doneInBatch += 1
+            if let st = latestSettings {
+                pump(settings: st)
+            }
+            if activeCount == 0 && queue.isEmpty {
+                finishBatch()
+            }
+        }
+
+        if settings.mode == .hubServer && (settings.normalizedBaseURL.isEmpty || settings.activeRoute == .offline) {
+            await NetworkRouteManager.shared.resolveBestRoute(settings: settings, force: true)
+        }
+        guard !settings.normalizedBaseURL.isEmpty else {
+            failedInBatch += 1
+            if firstErrorInBatch.isEmpty {
+                firstErrorInBatch = "未连接到 ImmichHub 服务端（局域网或外网不可用）"
+            }
+            return
+        }
+
+        do {
+            let (data, mime) = try await LocalDownloadsManager.shared.readPhotoData(for: job.item)
+            let (_, isDup) = try await HubAPI.shared.uploadLocalPhotoToImmich(
+                settings: settings,
+                data: data,
+                filename: job.item.displayName,
+                mime: mime,
+                albumName: job.albumName,
+                favorite: job.favorite
+            )
+            succeededInBatch += 1
+            if isDup { duplicatesInBatch += 1 }
+            if job.deleteAfter {
+                LocalDownloadsManager.shared.deletePhotos(ids: [job.item.id])
+            } else {
+                LocalDownloadsManager.shared.markUploadedToImmich(ids: [job.item.id])
+            }
+        } catch {
+            failedInBatch += 1
+            if firstErrorInBatch.isEmpty {
+                firstErrorInBatch = error.localizedDescription
+            }
+        }
+    }
+
+    private func finishBatch() {
+        isUploading = false
+        currentFileName = ""
+        let targetText = lastBatchAlbum.isEmpty ? "Immich" : "相册「\(lastBatchAlbum)」"
+        if failedInBatch == 0 && succeededInBatch > 0 {
+            Haptics.success()
+            let dupNote = duplicatesInBatch > 0 ? "（含 \(duplicatesInBatch) 张已存在）" : ""
+            let delNote = lastBatchDeleted ? "，已清理本地副本" : ""
+            lastResultIsError = false
+            lastResultMessage = "已上传 \(succeededInBatch) 张到 \(targetText)\(dupNote)\(delNote)"
+        } else if succeededInBatch > 0 {
+            Haptics.warning()
+            lastResultIsError = true
+            lastResultMessage = "上传完成：成功 \(succeededInBatch) 张，失败 \(failedInBatch) 张（\(firstErrorInBatch)）"
+        } else if failedInBatch > 0 {
+            Haptics.warning()
+            lastResultIsError = true
+            lastResultMessage = "上传失败：\(firstErrorInBatch)"
+        }
+        lastResultToken += 1
     }
 }

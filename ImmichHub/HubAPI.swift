@@ -108,10 +108,10 @@ final class HubAPI: @unchecked Sendable {
         cfg.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024)
         self.session = URLSession(configuration: cfg)
 
-        // Dedicated WAN session: 6 concurrent connections avoids TCP/frp congestion collapse on limited home upload
+        // Dedicated WAN session: 6 concurrent connections with 10s request timeout so dead mobile/frp sockets fail fast!
         let wanCfg = URLSessionConfiguration.default
-        wanCfg.timeoutIntervalForRequest = 20
-        wanCfg.timeoutIntervalForResource = 75
+        wanCfg.timeoutIntervalForRequest = 10
+        wanCfg.timeoutIntervalForResource = 35
         wanCfg.httpMaximumConnectionsPerHost = 6
         wanCfg.waitsForConnectivity = true
         wanCfg.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 32 * 1024 * 1024)
@@ -119,18 +119,18 @@ final class HubAPI: @unchecked Sendable {
 
         // Dedicated lightweight JSON API session: never queued behind large 4K image downloads or neighbor prefetches!
         let apiCfg = URLSessionConfiguration.ephemeral
-        apiCfg.timeoutIntervalForRequest = 15
+        apiCfg.timeoutIntervalForRequest = 12
         apiCfg.timeoutIntervalForResource = 30
         apiCfg.httpMaximumConnectionsPerHost = 6
         apiCfg.waitsForConnectivity = true
         self.apiSession = URLSession(configuration: apiCfg)
 
         imageCache.countLimit = 280
-        imageCache.totalCostLimit = 56 * 1024 * 1024
-        originalCache.countLimit = 10
-        originalCache.totalCostLimit = 96 * 1024 * 1024
-        rawOrigCache.countLimit = 4
-        rawOrigCache.totalCostLimit = 48 * 1024 * 1024
+        imageCache.totalCostLimit = 64 * 1024 * 1024
+        originalCache.countLimit = 14
+        originalCache.totalCostLimit = 180 * 1024 * 1024
+        rawOrigCache.countLimit = 6
+        rawOrigCache.totalCostLimit = 64 * 1024 * 1024
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -533,7 +533,7 @@ final class HubAPI: @unchecked Sendable {
         switch kind {
         case "thumb": maxPixelSize = 720
         case "preview": maxPixelSize = 2048
-        default: maxPixelSize = 3840 // 4K Ultra-HD viewing cap: 3x Retina sharp on iPhone 14 Plus without 200MB RAM spikes!
+        default: maxPixelSize = 2560 // 2.5K Retina viewing cap: 2.25x less RAM & 2x faster decode, fits 10-12 originals in RAM!
         }
 
         // 2. Persistent cross-route disk cache hit (0 bytes network traffic, works across LAN <-> WAN & restarts!)
@@ -729,8 +729,24 @@ final class HubAPI: @unchecked Sendable {
         for attempt in 0..<maxAttempts {
             if Task.isCancelled { throw CancellationError() }
             do {
-                let req = try makeRequest(settings: settings, path: path, accept: "image/*,*/*")
-                let (data, resp) = try await performDataRequest(req, using: sess, priority: priority)
+                var req = try makeRequest(settings: settings, path: path, accept: "image/*,*/*")
+                let useFreshWANSocket = (settings.isExternalDataSaver && attempt > 0)
+                var activeSess = sess
+                var tempSess: URLSession? = nil
+                if useFreshWANSocket {
+                    let eCfg = URLSessionConfiguration.ephemeral
+                    eCfg.timeoutIntervalForRequest = 8.0
+                    eCfg.timeoutIntervalForResource = 16.0
+                    eCfg.waitsForConnectivity = false
+                    let es = URLSession(configuration: eCfg)
+                    tempSess = es
+                    activeSess = es
+                    req.timeoutInterval = 8.0
+                    req.setValue("close", forHTTPHeaderField: "Connection")
+                }
+                defer { tempSess?.finishTasksAndInvalidate() }
+
+                let (data, resp) = try await performDataRequest(req, using: activeSess, priority: priority)
                 try validateHTTP(resp, data)
                 if data.isEmpty {
                     throw HubAPIError.invalidImage
